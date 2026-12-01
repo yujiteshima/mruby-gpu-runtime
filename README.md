@@ -18,7 +18,7 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 
 - Device selection and feature reporting (`GPU.info`): done, see [Devices and features](#devices-and-features)
 - Buffers that carry a dtype and a shape, and a batch that records dispatches and submits them once
-- Pipelines created from SPIR-V, with the shaders embedded in the binary
+- Pipelines created from SPIR-V, with the shaders embedded in the binary: see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)
 - A C API with a single header for gem authors (`include/gpu_runtime.h`)
 - A profiler: `GPU.profile { ... }` with per-dispatch GPU time and Chrome trace output
 - A GitHub Actions template that runs the tests on Mesa lavapipe, so no GPU is needed
@@ -116,7 +116,51 @@ In `mrbgem.rake` the gem needs only the dependency. The include path and the Vul
 spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
 ```
 
-[`test/capi`](test/capi) is a small gem written this way, with its shaders embedded as SPIR-V.
+[`test/capi`](test/capi) is a small gem written this way, with its shaders embedded as SPIR-V, as the next section describes.
+
+## Shaders in a GPU gem
+
+A gem's own compute shaders are built into the binary as SPIR-V. The program then reads no shader file when it runs, and the binary still works after it is moved to another directory. The SPIR-V is committed as C headers, one for each shader, so building the gem needs no glslang. [`test/capi`](test/capi) works this way, with its headers directly in `src/`.
+
+| | |
+|---|---|
+| Source | `shader/<name>.comp`, in GLSL |
+| Header | `src/shader/<name>_spv.h`, written by `glslangValidator -V --vn <array> <name>.comp -o <header>` |
+| Writing the headers again | `make -C shader`, with glslang 16.6.0 |
+| Check | the `Check the SPIR-V` job of the [CI template](docs/ci-template.md) |
+
+1. Keep the GLSL sources in `shader/`, with a Makefile there that writes one header for each `.comp`:
+
+   ```make
+   # After editing a shader: make -C shader, with glslang 16.6.0, the
+   # GLSLANG_VERSION of .github/workflows/ci.yml. Commit the headers.
+   GLSLANG ?= glslangValidator
+
+   all: $(patsubst %.comp,../src/shader/%_spv.h,$(wildcard *.comp))
+
+   ../src/shader/%_spv.h: %.comp
+   	@mkdir -p $(@D)
+   	$(GLSLANG) -V --vn mygem_$*_spv $< -o $@
+
+   .PHONY: all
+   ```
+
+2. Commit the headers. One source file in `src/` includes them by a relative path, and creates the pipelines from the arrays:
+
+   ```c
+   #include "shader/add_spv.h"   /* const uint32_t mygem_add_spv[] */
+
+   gpu_rt_pipeline *add = gpu_rt_pipeline_create(mrb, ctx, mygem_add_spv, sizeof(mygem_add_spv),
+                                                 &layout, "add", NULL);
+   ```
+
+3. In the gem's copy of the CI template, set `SPIRV_FILES: src/shader/*_spv.h` and `SHADER_BUILD: make -C shader`.
+
+- `mrbgem.rake` needs no line for this: no include path, no extra source and no build step. mruby compiles `src/*.c`, and `#include "..."` looks in the directory of the including file first. The build does not run glslang, even when it is installed, and writes nothing into the gem's source tree.
+- After editing a `.comp`, run `make -C shader`, and commit the `.comp` and its header together. Until then, the build keeps using the old header.
+- Name each array after the gem (`--vn mygem_add_spv`). The arrays have external linkage: two gems with a shader of the same name would not link into one mruby if their arrays had the same name. Include each header in one source file only, since it defines the array. (`test/capi` uses short names, because it is a test gem.)
+- Use glslang 16.6.0. `glslangValidator --version` prints `Glslang Version: 11:16.6.0`. glslang writes its version into the first line of every header, and another version may also compile a shader differently, so the CI makes the headers again with exactly this version and fails on any difference. Khronos publishes builds for Linux, macOS and Windows with the [16.6.0 release](https://github.com/KhronosGroup/glslang/releases/tag/16.6.0). Ubuntu 24.04's `glslang-tools` is 15.1.0, so it will not do.
+- To move to another glslang version, change `GLSLANG_VERSION` and `GLSLANG_SHA256` in `.github/workflows/ci.yml`, run `make -C shader` with that version, and commit the workflow and every header in one commit.
 
 ## Errors
 
@@ -185,7 +229,7 @@ cd /path/to/mruby && MRUBY_CONFIG=build_config.rb rake
 ./build/host/bin/mruby /path/to/mruby-gpu-runtime/test/runtime_test.rb   # ALL TESTS PASSED
 ```
 
-`test/capi` gives the test script a way to call the C API. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader`, which needs `glslangValidator`. The CI runs `spirv-val` on these headers; see [docs/ci-template.md](docs/ci-template.md).
+`test/capi` gives the test script a way to call the C API. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader` with glslang 16.6.0 (see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)). The CI makes these headers again, fails if they differ from the commit, and runs `spirv-val` on them; see [docs/ci-template.md](docs/ci-template.md).
 
 mruby-gpu-narray's tests run on top of this gem as well.
 
