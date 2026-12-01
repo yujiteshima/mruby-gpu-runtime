@@ -108,7 +108,7 @@ A GPU gem includes one header, `<gpu_runtime.h>`, and never calls Vulkan itself.
 - Creating a pipeline that already exists, with the same SPIR-V and the same layout, returns another handle to it and compiles nothing. Each handle is released once.
 - `gpu_rt_dispatch` records a dispatch, with a label that names the operation, into the batch that all GPU gems share. Nothing runs until a result is needed: `gpu_rt_buffer_map` waits for the dispatches that touch that buffer, and `gpu_rt_sync` for all of them.
 - Every function takes `mrb` first and raises a Ruby exception when it fails: `GPU::Error` or a subclass for a failure of the device, the driver or a shader, and `ArgumentError` or `TypeError` for a mistake in the call. See [Errors](#errors).
-- `gpu_rt_require(mrb, 0, 1)` in the gem's init function stops the gem with a message that names both versions when the runtime provides another API version.
+- `gpu_rt_require(mrb, 0, 1)` in the gem's init function stops the gem with a message that names both versions and the calling source file when the runtime provides another API version. Where the compiler has `__FILE_NAME__` (clang 9 and later, GCC 12 and later), the message names only the file, for example `gpu_narray.c`, so the path of the gem's source tree is not built into the binary. With an older compiler it names the full path the file was compiled from.
 
 In `mrbgem.rake` the gem needs only the dependency. The include path and the Vulkan loader come with it:
 

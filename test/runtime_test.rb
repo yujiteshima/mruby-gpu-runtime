@@ -228,6 +228,17 @@ if Object.const_defined?(:GPURuntimeTest)
     assert_raise_message("gpu_rt_require refuses an older minor while the major is 0",
                          RuntimeError, "Update the gem") { T.require_api(0, minor - 1) }
   end
+  # With __FILE_NAME__ the message names the file alone, so the path of the
+  # gem's source tree is not built into the binary.
+  if T.file_name_macro?
+    begin
+      T.require_api(major, minor + 1)
+      ng("gpu_rt_require names the calling file without its directory", "nothing was raised")
+    rescue RuntimeError => e
+      assert_true("gpu_rt_require names the calling file without its directory",
+                  e.message.start_with?("capi_test.c needs "), e.message.inspect)
+    end
+  end
 
   # -- context --
   assert_true("the context is ready once GPU.info has run", T.ready?)
