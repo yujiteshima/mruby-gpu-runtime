@@ -299,7 +299,11 @@ size_t gpu_rt_buffer_size(mrb_state *mrb, gpu_rt_buffer *buf);
  * first, so the bytes are the current ones. Never returns NULL; raises
  * GPU::Error (GPU::OutOfMemoryError as a rule) when the mapping fails. Unmap before the next dispatch that
  * uses the buffer, and do not map a buffer twice. The pointer of an empty
- * buffer must not be dereferenced. */
+ * buffer must not be dereferenced.
+ *
+ * Inside GPU.profile, one mapping is one host transfer of gpu_rt_buffer_size()
+ * bytes, timed from the end of the wait above until gpu_rt_buffer_unmap(). So
+ * unmap as soon as the copy is done. */
 void *gpu_rt_buffer_map(mrb_state *mrb, gpu_rt_buffer *buf);
 void  gpu_rt_buffer_unmap(mrb_state *mrb, gpu_rt_buffer *buf);
 

@@ -592,7 +592,7 @@ void gpu_rt_dispatch(mrb_state *mrb, const gpu_rt_dispatch_desc *d) {
 
 void gpu_rt_sync(mrb_state *mrb, gpu_rt_context *ctx) {
   check_context(mrb, ctx, "gpu_rt_sync");
-  gpu_flush(mrb);
+  gpu_flush(mrb, GPU_FLUSH_SYNC);
 }
 
 void gpu_rt_buffer_sync(mrb_state *mrb, gpu_rt_buffer *buf) {

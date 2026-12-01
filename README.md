@@ -13,6 +13,7 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 - Pipelines are cached. The same SPIR-V with the same layout is compiled once, however many times it is asked for.
 - Each buffer has a `VkDeviceMemory` of its own; there is no memory pool yet.
 - The device can be chosen, and `GPU.info[:features]` says what it can do; see [Devices and features](#devices-and-features).
+- `GPU.profile { ... }` shows where the time of a block goes, as a table and as a trace for Perfetto; see [Profiling](#profiling).
 
 ## What it will provide
 
@@ -20,7 +21,7 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 - Buffers that carry a dtype and a shape, and a batch that records dispatches and submits them once
 - Pipelines created from SPIR-V, with the shaders embedded in the binary
 - A C API with a single header for gem authors (`include/gpu_runtime.h`)
-- A profiler: `GPU.profile { ... }` with per-dispatch GPU time and Chrome trace output
+- A profiler: `GPU.profile { ... }` with per-dispatch GPU time and Chrome trace output: done, see [Profiling](#profiling)
 - A GitHub Actions template that runs the tests on Mesa lavapipe, so no GPU is needed
 
 [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray) and [mruby-gpu-kernel](https://github.com/yujiteshima/mruby-gpu-kernel) will be rebuilt on top of it. Like them, it links only against the Vulkan loader.
@@ -73,6 +74,87 @@ The values above are an example. `GPU.info[:features]` always has these four key
 | `:memory_budget` | The device has `VK_EXT_memory_budget`. | `GPU_RT_FEATURE_MEMORY_BUDGET` |
 
 `true` means that the device has the feature and that the runtime has turned it on, so it can be used. The runtime turns on 8-bit storage and the memory-budget extension whenever the device has them; the other two need nothing turned on. A gem asks with `gpu_rt_context_has_feature`, which gives the same answers.
+
+## Profiling
+
+`GPU.profile` runs a block and records what its GPU work did: each dispatch and its time, each wait for a batch, and each host transfer.
+
+```ruby
+prof = GPU.profile do
+  a = GPU::SFloat[1, 2, 3, 4, 5, 6, 7, 8]
+  (a * 2 + 1 - 3 + 4).to_a
+end
+puts prof.table
+prof.write_trace("trace.json")   # open it in https://ui.perfetto.dev
+```
+
+```
+GPU.profile on Apple M6: 3020.000 us, 4 dispatches, 1 wait, 2 transfers
+dispatch time: GPU time from timestamp queries
+
+operation  count      time (us)      mean (us)   share
+scale          1          7.791          7.791    36.5%
+adds           3         13.542          4.514    63.5%
+total          4         21.333
+
+wait               count      time (us)  GPU busy (us)  dispatches
+buffer                 1       1032.291         21.333           4
+total                  1       1032.291         21.333           4
+
+transfers          count          bytes      time (us)
+mapped buffers         2             64          3.584
+```
+
+The four dispatches ran in one batch, and the host waited once, at `to_a`. On this Mac the GPU was busy for 21 µs of that 1 ms wait.
+
+| | |
+|---|---|
+| `GPU.profile(timestamps: true) { ... }` | Runs the block and returns a `GPU::Profile`. `timestamps: false` times the dispatches on the CPU side even where the device has timestamp queries. |
+| `GPU.profiling?` | `true` while a `GPU.profile` block runs. |
+| `#table` | The text above. |
+| `#trace` | The Chrome trace JSON, as a String. |
+| `#write_trace(path)` | Writes `#trace` to a file and returns the path. |
+| `#dispatches` | `[{label:, batch:, time_us:, clock:, groups:}, ...]` in the order they were recorded. |
+| `#waits` | `[{reason:, batch:, dispatches:, time_us:, gpu_us:}, ...]`, one for each batch. |
+| `#transfers` | `[{bytes:, time_us:}, ...]`, one for each mapping. |
+| `#clock` | `:gpu` (timestamp queries) or `:cpu`: which kind of time the dispatches have. |
+| `#time_us` | How long the block took. |
+
+What is recorded:
+
+- **A dispatch** is named by the label its gem gave `gpu_rt_dispatch` (`"scale"`, `"adds"`, `"kernel"`, ...), or else its pipeline's label.
+- **A wait** is the host ending a batch, submitting it and waiting for its fence. Its reason says why the batch ran then: `:sync` (`GPU.sync`, `gpu_rt_sync`), `:buffer` (a buffer the batch uses was mapped or synced, as by `to_a`), `:descriptor_sets` or `:push_constants` (the batch was full), `:eager` (`GPU.sync_mode = :eager`), `:sync_mode` (setting `:eager`) or `:profile` (the end of a block). There is also `:timestamp_queries`, for a batch with more dispatches than the profiler has queries, which the descriptor sets do not allow today. `gpu_us` is how long the GPU was busy with it, when there are timestamps.
+- **A transfer** is one mapping of a buffer, from `gpu_rt_buffer_map` to `gpu_rt_buffer_unmap`. Every read and write of narray goes through one. Its bytes are the buffer's size, and its time starts after the wait the mapping may cause, which is a wait of its own.
+
+### The trace
+
+`#write_trace` writes the Trace Event Format's JSON object form, which [Perfetto](https://ui.perfetto.dev) and `chrome://tracing` open. Times are microseconds from the start of the block. One process has three tracks:
+
+| Track | Slices |
+|---|---|
+| host | the block (`GPU.profile`), the recording of each dispatch (`record scale`), each transfer (`map`) |
+| wait | each wait for a batch, named by its reason (`wait (buffer)`) |
+| GPU | each dispatch, named by its label; the track's name says which kind of time it has |
+
+### How the time is measured
+
+- **Timestamps.** Where the compute queue has timestamp queries (`GPU.info[:features][:timestamp_query]`), a batch recorded inside a profile writes one timestamp before its first dispatch and one after each dispatch (`BOTTOM_OF_PIPE`). A dispatch's time runs from the timestamp before it to its own, so it includes the barrier between it and the dispatch before. Ticks are masked to the queue's `timestampValidBits`, counted from the batch's first timestamp so that one wrap-around does no harm, and turned into nanoseconds with `timestampPeriod`.
+- **Without timestamps** (`timestampValidBits` is 0), or with `timestamps: false`, the host can only time a whole batch, from the end of recording to the fence. Each dispatch of the batch gets an equal share of that. `#clock` is then `:cpu`, and the table and the trace say so.
+- **The query pool** has `GPU_MAX_DESC_SETS + 2` (258) queries. It is created by the first profile that uses timestamps and kept until the device is torn down. A batch recorded inside a profile resets the whole pool as its first command. A batch holds at most 256 dispatches, because each takes a descriptor set, so it never needs more queries than the pool has; the runtime checks that anyway, and would end the batch early as it does for the other budgets.
+- **Two clocks.** GPU time is not host time, and the offset between them is not measured. The dispatches of a batch keep the durations and gaps their timestamps give, and the batch as a whole is placed on the host's time axis so that it ends when the host's wait for it ended. It is moved later if that would put it before the submit, or over the batch before it. Timestamps that say the GPU was busy for more than twice as long as the host waited (plus 1 ms) cannot be right, and that batch is shown with CPU-side time instead.
+- **Host time** is `CLOCK_MONOTONIC` (`CLOCK_MONOTONIC_RAW` on macOS, whose `CLOCK_MONOTONIC` counts whole microseconds).
+
+### Blocks
+
+- `GPU.profile` first runs whatever was recorded before it, without recording that, so every batch it sees holds only its own dispatches. When the block ends, its dispatches that still wait run (a wait with the reason `:profile`), so each has its time.
+- A profile inside another records into both: the inner one gets what happened during its block, and the outer one all of its own block, the inner one's included. The inner one uses the outer one's kind of time; asking it for another raises `ArgumentError`.
+- An exception in the block ends the profile and goes on, with its class unchanged; nothing is returned. `break` ends it too.
+- `GPU.profile` starts the device, like any GPU operation, even when its block does no GPU work.
+- A `GPU::Profile` is a copy: it does not change after its block, and outlives the device.
+
+### Overhead
+
+With no profile running, the runtime tests one flag at each place it would record something: no clock is read, nothing is allocated, and no command is added to the batch. Inside a profile, each dispatch adds a timestamp write, and each batch a query-pool reset and one `vkGetQueryPoolResults`.
 
 ## Depending on it
 

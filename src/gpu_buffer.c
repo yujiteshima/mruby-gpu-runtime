@@ -51,6 +51,7 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
    * uint[] on a device without 8-bit or 16-bit storage access. */
   buf->bytes = (size + 3) & ~(VkDeviceSize)3;
   buf->epoch = 0;   /* never bound; no batch can be waiting on it */
+  buf->profile_mapped = 0;
   if (buf->bytes == 0) buf->bytes = sizeof(float); /* avoid zero-size allocation */
   char op[64];   /* the operation, for the message of a failure below */
   snprintf(op, sizeof(op), "creating a buffer of %llu bytes", (unsigned long long)size);
@@ -168,18 +169,29 @@ mrb_value wrap_buffer(mrb_state *mrb, struct RClass *klass, GpuBuffer *buf) {
  *
  * This is the sync point of the whole library: the host is about to look at
  * (or change) the bytes, so any queued dispatch that reads or writes this
- * buffer has to run first. A buffer the batch never touched maps at once. */
+ * buffer has to run first. A buffer the batch never touched maps at once.
+ *
+ * Inside GPU.profile, a mapping is one host transfer of the buffer's size,
+ * timed from map to unmap. The time starts after the wait above, which the
+ * profiler shows as a wait of its own. */
 void *map_buffer(mrb_state *mrb, GpuBuffer *buf) {
   gpu_sync_buffer(mrb, buf);
+  const uint64_t start = gpu_profiling ? gpu_profile_now() : 0;
   void *mapped = NULL;
   VkResult r = vkMapMemory(g_ctx.device, buf->memory, 0, buf->bytes, 0, &mapped);
   if (r != VK_SUCCESS) gpu_fail(mrb, r, "vkMapMemory", "mapping a buffer");
   if (!mapped) {
     GPU_RAISE(mrb, GPU_RT_ERROR_GENERIC, "mapping a buffer: vkMapMemory returned no pointer");
   }
+  buf->profile_mapped = start;
   return mapped;
 }
 
 void unmap_buffer(GpuBuffer *buf) {
   vkUnmapMemory(g_ctx.device, buf->memory);
+  if (buf->profile_mapped) {
+    /* A profile that ended while the buffer was mapped no longer records. */
+    if (gpu_profiling) gpu_profile_transfer(buf->size, buf->profile_mapped, gpu_profile_now());
+    buf->profile_mapped = 0;
+  }
 }

@@ -337,6 +337,7 @@ static void batch_begin(mrb_state *mrb, const char *op) {
   VkResult r = vkBeginCommandBuffer(g_ctx.batch_cmd, &begin);
   if (r != VK_SUCCESS) gpu_fail(mrb, r, "vkBeginCommandBuffer", op);
   g_ctx.batch_recording = 1;
+  if (gpu_profiling) gpu_profile_batch_begin(g_ctx.batch_cmd);
 }
 
 /* A descriptor pool for GPU_MAX_DESC_SETS sets and the given number of
@@ -362,7 +363,7 @@ static VkResult create_desc_pool(uint32_t storage, uint32_t uniform, VkDescripto
  * first, which also needs the batch to have run. */
 static VkDescriptorSet alloc_desc_set(mrb_state *mrb, const GpuLayout *layout, const char *op) {
   if (g_ctx.pool_storage < g_ctx.want_storage || g_ctx.pool_uniform < g_ctx.want_uniform) {
-    gpu_flush(mrb);   /* the recorded dispatches use sets of the old pool */
+    gpu_flush(mrb, GPU_FLUSH_DESC_SETS);   /* the recorded dispatches use sets of the old pool */
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkResult pr = create_desc_pool(g_ctx.want_storage, g_ctx.want_uniform, &pool);
     if (pr != VK_SUCCESS) gpu_fail(mrb, pr, "vkCreateDescriptorPool", op);
@@ -374,7 +375,7 @@ static VkDescriptorSet alloc_desc_set(mrb_state *mrb, const GpuLayout *layout, c
   if (g_ctx.batch_sets >= GPU_MAX_DESC_SETS ||
       layout->storage_buffers > g_ctx.pool_storage - g_ctx.batch_storage ||
       layout->uniform_buffers > g_ctx.pool_uniform - g_ctx.batch_uniform) {
-    gpu_flush(mrb);
+    gpu_flush(mrb, GPU_FLUSH_DESC_SETS);
   }
   VkDescriptorSetAllocateInfo dsai = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -390,7 +391,7 @@ static VkDescriptorSet alloc_desc_set(mrb_state *mrb, const GpuLayout *layout, c
 #endif
   ) {
     /* Our count and the driver's disagree; a flush resets the pool either way. */
-    gpu_flush(mrb);
+    gpu_flush(mrb, GPU_FLUSH_DESC_SETS);
     r = vkAllocateDescriptorSets(g_ctx.device, &dsai, &set);
   }
   if (r != VK_SUCCESS) gpu_fail(mrb, r, "vkAllocateDescriptorSets", op);
@@ -407,6 +408,9 @@ void dispatch_pipeline(
     uint32_t group_x, uint32_t group_y, uint32_t group_z,
     const char *label)
 {
+  /* When a GPU.profile block runs, the host time this dispatch takes to record. */
+  const uint64_t record_start = gpu_profiling ? gpu_profile_now() : 0;
+
   /* Exceeding maxComputeWorkGroupCount is invalid usage, and what happens is
    * up to the driver: lavapipe runs the dispatch anyway and returns the right
    * answer, so the limit is easy to miss in testing, while a driver bounded by
@@ -434,8 +438,11 @@ void dispatch_pipeline(
     uint32_t first = g_ctx.batch_push_bytes ? g_ctx.batch_push_first : block;
     /* Where this block would end, counted as in the comment at the macro. */
     uint64_t end = (uint64_t)g_ctx.batch_push_bytes + block - first + block;
-    if (end > GPU_BATCH_PUSH_BYTES) gpu_flush(mrb);
+    if (end > GPU_BATCH_PUSH_BYTES) gpu_flush(mrb, GPU_FLUSH_PUSH_CONSTANTS);
   }
+  /* And within the profiler's timestamp queries (GPU_PROFILE_QUERIES), which
+   * the descriptor sets below always run out before. */
+  if (gpu_profiling && gpu_profile_batch_full()) gpu_flush(mrb, GPU_FLUSH_QUERIES);
 
   /* What a Vulkan failure below is reported under: the same prefix as the
    * checks in gpu_rt_dispatch. */
@@ -487,6 +494,10 @@ void dispatch_pipeline(
       0, push_size, push_data);
   }
   vkCmdDispatch(cmd, group_x, group_y, group_z);
+  if (gpu_profiling) {
+    gpu_profile_dispatch(cmd, g_ctx.batch_dispatches, label, group_x, group_y, group_z,
+                         record_start);
+  }
   if (push_size > 0) {
     /* After a flush above, or in alloc_desc_set, both numbers are 0 again. */
     if (push_size > g_ctx.batch_push_max) g_ctx.batch_push_max = push_size;
@@ -510,7 +521,7 @@ void dispatch_pipeline(
   for (uint32_t i = num_storage; i < num_buffers; i++) uniforms[i - num_storage]->epoch = g_ctx.epoch;
   g_ctx.batch_dispatches++;
 
-  if (g_ctx.eager) gpu_flush(mrb);
+  if (g_ctx.eager) gpu_flush(mrb, GPU_FLUSH_EAGER);
 }
 
 /* Free what the GC could not: buffers whose owners died while a batch still
@@ -525,12 +536,14 @@ static void bury_graveyard(mrb_state *mrb) {
   g_ctx.graveyard_len = 0;
 }
 
-void gpu_flush(mrb_state *mrb) {
+void gpu_flush(mrb_state *mrb, GpuFlushReason why) {
   if (!g_ctx.initialized) return;
   VkResult r = VK_SUCCESS;
   const char *step = NULL;
 
   if (g_ctx.batch_recording) {
+    /* The wait GPU.profile shows: from the end of recording until the fence. */
+    const uint64_t wait_start = gpu_profiling ? gpu_profile_now() : 0;
     step = "vkEndCommandBuffer";
     r = vkEndCommandBuffer(g_ctx.batch_cmd);
     if (r == VK_SUCCESS) {
@@ -549,6 +562,7 @@ void gpu_flush(mrb_state *mrb) {
       r = vkWaitForFences(g_ctx.device, 1, &g_ctx.batch_fence, VK_TRUE, UINT64_MAX);
       if (r == VK_SUCCESS) vkResetFences(g_ctx.device, 1, &g_ctx.batch_fence);
     }
+    if (gpu_profiling) gpu_profile_batch_done(why, wait_start, gpu_profile_now(), r == VK_SUCCESS);
     /* Whatever happened, this command buffer is spent; the next batch_begin
      * resets it. */
     g_ctx.batch_recording = 0;
@@ -574,7 +588,7 @@ void gpu_flush(mrb_state *mrb) {
 }
 
 void gpu_sync_buffer(mrb_state *mrb, GpuBuffer *buf) {
-  if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) gpu_flush(mrb);
+  if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) gpu_flush(mrb, GPU_FLUSH_BUFFER);
 }
 
 /* ---- Devices ----
@@ -1050,6 +1064,7 @@ void gpu_shutdown(mrb_state *mrb) {
   g_ctx.batch_recording = 0;
   bury_graveyard(mrb);
   gpu_pipelines_shutdown(mrb);
+  gpu_profile_shutdown();
   free(g_ctx.graveyard);
   g_ctx.graveyard = NULL;
   g_ctx.graveyard_cap = 0;
