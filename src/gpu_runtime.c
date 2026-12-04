@@ -122,7 +122,7 @@ static mrb_value gpu_s_set_device(mrb_state *mrb, mrb_value self) {
  * result does this implicitly; call it yourself to time a batch, or before
  * handing a buffer to something outside this library. */
 static mrb_value gpu_s_sync(mrb_state *mrb, mrb_value self) {
-  gpu_flush(mrb);
+  gpu_flush(mrb, GPU_FLUSH_SYNC);
   return mrb_nil_value();
 }
 
@@ -147,7 +147,7 @@ static mrb_value gpu_s_set_sync_mode(mrb_state *mrb, mrb_value self) {
   mrb_get_args(mrb, "n", &mode);
   if (mode == mrb_intern_lit(mrb, "eager")) {
     g_ctx.eager = 1;
-    gpu_flush(mrb);   /* nothing may stay queued once the mode says nothing is */
+    gpu_flush(mrb, GPU_FLUSH_SYNC_MODE);   /* nothing may stay queued once the mode says nothing is */
   } else if (mode == mrb_intern_lit(mrb, "deferred")) {
     g_ctx.eager = 0;
   } else {
@@ -167,6 +167,7 @@ void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, gpu, "sync_mode=",  gpu_s_set_sync_mode, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "devices",     gpu_s_devices,     MRB_ARGS_NONE());
   mrb_define_module_function(mrb, gpu, "device=",     gpu_s_set_device,  MRB_ARGS_REQ(1));
+  gpu_profile_define(mrb, gpu);   /* GPU.profile, GPU.profiling?, GPU::Profile */
 
   /* The exception classes of every GPU gem (gpu_runtime.h, "Errors"). Defined
    * here so that they exist before the gems that raise them are initialised. */

@@ -40,6 +40,213 @@ def assert_raise(label, klass)
   ng(label, "expected #{klass}, but nothing was raised")
 end
 
+# A JSON parser small enough to live here, for the traces of GPU.profile:
+# mruby's default gems have none, and no Regexp. It raises ArgumentError on
+# anything that is not well-formed JSON. Strings come back with their escapes
+# as written.
+class MiniJSON
+  def self.parse(s)
+    j = new(s)
+    v = j.value
+    j.space
+    j.bad("trailing characters") if j.at < s.bytesize
+    v
+  end
+
+  attr_reader :at
+
+  def initialize(s)
+    @s = s
+    @n = s.bytesize
+    @at = 0
+  end
+
+  def bad(what)
+    raise ArgumentError, "JSON: #{what} at byte #{@at}"
+  end
+
+  def peek
+    @at < @n ? @s.getbyte(@at) : nil
+  end
+
+  def space
+    while (b = peek) && (b == 32 || b == 9 || b == 10 || b == 13)
+      @at += 1
+    end
+  end
+
+  def digit?(b)
+    b && b >= 48 && b <= 57
+  end
+
+  def digits
+    bad("a digit expected") unless digit?(peek)
+    @at += 1 while digit?(peek)
+  end
+
+  def value
+    space
+    case peek
+    when 123 then object                      # {
+    when 91 then array                        # [
+    when 34 then string                       # "
+    when 116 then word("true", true)
+    when 102 then word("false", false)
+    when 110 then word("null", nil)
+    when nil then bad("a value expected")
+    else number
+    end
+  end
+
+  def word(w, v)
+    bad("#{w} expected") unless @s.byteslice(@at, w.bytesize) == w
+    @at += w.bytesize
+    v
+  end
+
+  def object
+    @at += 1
+    h = {}
+    space
+    if peek == 125
+      @at += 1
+      return h
+    end
+    loop do
+      space
+      bad("a key expected") unless peek == 34
+      k = string
+      space
+      bad(": expected") unless peek == 58
+      @at += 1
+      h[k] = value
+      space
+      b = peek
+      @at += 1
+      return h if b == 125
+      bad(", or } expected") unless b == 44
+    end
+  end
+
+  def array
+    @at += 1
+    a = []
+    space
+    if peek == 93
+      @at += 1
+      return a
+    end
+    loop do
+      a << value
+      space
+      b = peek
+      @at += 1
+      return a if b == 93
+      bad(", or ] expected") unless b == 44
+    end
+  end
+
+  def string
+    @at += 1
+    start = @at
+    loop do
+      b = peek
+      bad("unterminated string") if b.nil?
+      bad("control character in a string") if b < 32
+      if b == 34
+        s = @s.byteslice(start, @at - start)
+        @at += 1
+        return s
+      end
+      if b == 92                              # \
+        @at += 1
+        e = peek
+        if e == 117                           # \uXXXX
+          4.times do
+            @at += 1
+            h = peek
+            bad("hex digit expected") unless digit?(h) || (h && ((h >= 97 && h <= 102) || (h >= 65 && h <= 70)))
+          end
+        else
+          bad("bad escape") unless e && [34, 92, 47, 98, 102, 110, 114, 116].include?(e)
+        end
+      end
+      @at += 1
+    end
+  end
+
+  def number
+    start = @at
+    @at += 1 if peek == 45                    # -
+    if peek == 48
+      @at += 1
+    else
+      digits
+    end
+    if peek == 46                             # .
+      @at += 1
+      digits
+    end
+    if peek == 101 || peek == 69              # e E
+      @at += 1
+      @at += 1 if peek == 43 || peek == 45
+      digits
+    end
+    t = @s.byteslice(start, @at - start)
+    t.include?(".") || t.include?("e") || t.include?("E") ? t.to_f : t.to_i
+  end
+end
+
+# Check the trace of a GPU::Profile against the Chrome Trace Event Format: an
+# object with a traceEvents array, every event an object with ph, pid, tid
+# and ts, and every complete event ("X") with a name and a dur. Returns the
+# complete events, or nil when the check failed.
+def check_trace(label, prof)
+  doc = begin
+    MiniJSON.parse(prof.trace)
+  rescue ArgumentError => e
+    ng(label, e.message)
+    return nil
+  end
+  events = doc.is_a?(Hash) ? doc["traceEvents"] : nil
+  unless events.is_a?(Array)
+    ng(label, "no traceEvents array")
+    return nil
+  end
+  number = lambda { |v| v.is_a?(Integer) || v.is_a?(Float) }
+  bad = events.find do |ev|
+    !(ev.is_a?(Hash) && ev["ph"].is_a?(String) && ev["pid"].is_a?(Integer) && ev["tid"].is_a?(Integer) &&
+      number.call(ev["ts"]) && ev["ts"] >= 0 &&
+      (ev["ph"] != "X" || (ev["name"].is_a?(String) && number.call(ev["dur"]) && ev["dur"] >= 0)))
+  end
+  if bad
+    ng(label, "not a trace event: #{bad.inspect}")
+    return nil
+  end
+  ok(label)
+  events.select { |ev| ev["ph"] == "X" }
+end
+
+# Whether the slices of each thread nest or follow one another, as a trace
+# viewer needs: none starts inside another and ends after it.
+def slices_nest?(slices)
+  by_tid = {}
+  slices.each { |s| (by_tid[s["tid"]] ||= []) << s }
+  by_tid.values.all? do |list|
+    ends = []
+    list.sort { |a, b| a["ts"] == b["ts"] ? b["dur"] <=> a["dur"] : a["ts"] <=> b["ts"] }.all? do |s|
+      ends.pop while !ends.empty? && ends[-1] <= s["ts"] + 0.0005
+      fits = ends.empty? || s["ts"] + s["dur"] <= ends[-1] + 0.0005
+      ends.push(s["ts"] + s["dur"])
+      fits
+    end
+  end
+end
+
+def near?(a, b)
+  (a - b).abs < 0.01
+end
+
 # ---- choosing the device, before it starts ----
 #
 # These come first: GPU.info below starts the device, and then it cannot
@@ -196,6 +403,60 @@ assert_true("a GPU::Error is not a RuntimeError or an ArgumentError",
             !(GPU::Error <= RuntimeError) && !(GPU::Error <= ArgumentError))
 assert_true("a bad argument is not a GPU::Error",
             begin; GPU.sync_mode = :later; rescue GPU::Error; false; rescue ArgumentError; true; end)
+
+# ---- the profiler, with nothing dispatched ----
+# The dispatches, waits and transfers are tested with the C API below.
+assert_true("the test's JSON parser reads JSON, and refuses what is not",
+            MiniJSON.parse('{"a":[1,-2.5e3,true,null,"x\"y"],"b":{}}') ==
+              { "a" => [1, -2500.0, true, nil, 'x\"y'], "b" => {} } &&
+              ['{"a":1,}', '[1 2]', '{"a":}', '{"a":1', "\"\x01\"", '"\x"', '[01]', '{a:1}', '[1.]', 'nul', '[]]'].all? do |s|
+                begin; MiniJSON.parse(s); false; rescue ArgumentError; true; end
+              end)
+assert_true("no profile runs outside GPU.profile", GPU.profiling? == false)
+assert_raise_with("GPU.profile without a block -> ArgumentError", ArgumentError, "block") { GPU.profile }
+assert_raise_with("an unknown keyword -> ArgumentError", ArgumentError, "foo") { GPU.profile(foo: 1) {} }
+inside = nil
+empty = GPU.profile { inside = GPU.profiling? }
+assert_true("GPU.profile returns a GPU::Profile", empty.is_a?(GPU::Profile), empty.class.inspect)
+assert_true("GPU.profiling? is true inside the block and false after it",
+            inside == true && GPU.profiling? == false, inside.inspect)
+assert_true("an empty block records nothing",
+            empty.dispatches == [] && empty.waits == [] && empty.transfers == [],
+            [empty.dispatches, empty.waits, empty.transfers].inspect)
+CLOCK = feats[:timestamp_query] ? :gpu : :cpu
+assert_true("the profile has GPU time where the device has timestamp queries, and CPU-side time elsewhere",
+            empty.clock == CLOCK, empty.clock.inspect)
+assert_true("timestamps: false asks for CPU-side time", GPU.profile(timestamps: false) {}.clock == :cpu)
+assert_true("#time_us is how long the block took", empty.time_us.is_a?(Float) && empty.time_us >= 0,
+            empty.time_us.inspect)
+assert_true("#table is a String that says which kind of time it shows",
+            empty.table.is_a?(String) &&
+              empty.table.include?(CLOCK == :gpu ? "GPU time from timestamp queries" : "CPU-side time"),
+            empty.table.inspect)
+ev = check_trace("the trace of an empty block is Chrome trace JSON", empty)
+assert_true("and has only the block's own slice", ev && ev.map { |e| e["name"] } == ["GPU.profile"], ev.inspect)
+assert_true("GPU::Profile.new does not exist: a profile comes from GPU.profile",
+            begin; GPU::Profile.new; false; rescue NoMethodError; true; end)
+
+assert_raise_with("an exception in the block goes on", RuntimeError, "boom") { GPU.profile { raise "boom" } }
+assert_true("and ends the profile", GPU.profiling? == false)
+assert_raise("a GPU::Error in the block keeps its class", GPU::DeviceError) do
+  GPU.profile { raise GPU::DeviceError, "lost" }
+end
+assert_true("break leaves the block with its value and ends the profile",
+            GPU.profile { break 7 } == 7 && GPU.profiling? == false)
+assert_raise_with("a profile inside another cannot ask for another kind of time", ArgumentError,
+                  "inside") { GPU.profile { GPU.profile(timestamps: false) {} } }
+assert_true("and the outer one has ended too", GPU.profiling? == false)
+
+assert_raise_with("writing the trace where no file can be -> an error naming the path", StandardError,
+                  "/no/such/dir/trace.json") { empty.write_trace("/no/such/dir/trace.json") }
+if Object.const_defined?(:File)
+  path = "/tmp/mruby-gpu-runtime-test-trace.json"
+  assert_true("#write_trace writes #trace to a file, and returns the path",
+              empty.write_trace(path) == path && File.read(path) == empty.trace)
+  File.delete(path) rescue nil
+end
 
 # ---- the C API, through test/capi ----
 if Object.const_defined?(:GPURuntimeTest)
@@ -627,6 +888,162 @@ if Object.const_defined?(:GPURuntimeTest)
   600.times { acc = T.axpy(acc, one, 1.0) }   # more dispatches than the descriptor pool holds
   assert_true("600 chained dispatches, their intermediates garbage-collected",
               acc.read == [600.0, 600.0, 600.0, 600.0], acc.read.inspect)
+
+  # -- the profiler --
+  GPU.sync
+  src = B.floats(5).write([1, 2, 3, 4, 5])
+  before = T.axpy(src, src, 1.0)                 # recorded before the profile
+  tail = nil
+  prof = GPU.profile do
+    c = T.axpy(src, src, 2.0)                    # axpy
+    d = T.axpy(c, src, 0.5, "half-plus")         # its own label
+    T.inc(d)
+    T.inc(d)
+    d.read                                       # a wait for these 4, then a transfer of 20 bytes
+    tail = B.floats(3).write([1, 2, 3])          # a transfer of 12 bytes
+    T.inc(tail)
+    GPU.sync                                     # a wait for 1
+    T.inc(tail)                                  # still pending when the block ends
+  end
+  labels = prof.dispatches.map { |x| x[:label] }
+  assert_true("a profile records each dispatch of its block with its label, and none from before",
+              labels == ["axpy", "half-plus", "inc", "inc", "inc", "inc"], labels.inspect)
+  assert_true("with the batch it ran in", prof.dispatches.map { |x| x[:batch] } == [0, 0, 0, 0, 1, 2],
+              prof.dispatches.map { |x| x[:batch] }.inspect)
+  assert_true("and the workgroups it was dispatched with",
+              prof.dispatches.all? { |x| x[:groups] == [1, 1, 1] }, prof.dispatches.inspect)
+  waits = prof.waits.map { |w| [w[:reason], w[:dispatches]] }
+  assert_true("each wait says why the batch ran, and the block's last dispatches run at its end",
+              waits == [[:buffer, 4], [:sync, 1], [:profile, 1]], waits.inspect)
+  assert_true("so nothing is pending after the block", T.pending == 0, "pending = #{T.pending}")
+  assert_true("the dispatch from before the block ran at its start, without being recorded",
+              before.read == [2.0, 4.0, 6.0, 8.0, 10.0] && tail.read == [3.0, 4.0, 5.0], before.read.inspect)
+  bytes = prof.transfers.map { |t| t[:bytes] }
+  assert_true("each mapping is a transfer of the buffer's bytes", bytes == [20, 12], bytes.inspect)
+  assert_true("every time is a Float that is not negative",
+              (prof.dispatches + prof.waits + prof.transfers).all? { |x| x[:time_us].is_a?(Float) && x[:time_us] >= 0 },
+              prof.dispatches.inspect)
+  assert_true("each dispatch says which kind of time it has",
+              prof.dispatches.all? { |x| x[:clock] == CLOCK }, prof.dispatches.map { |x| x[:clock] }.inspect)
+  busy = prof.waits.map { |w| CLOCK == :gpu ? w[:gpu_us] : w[:time_us] }
+  sums = (0...prof.waits.size).map do |i|
+    prof.dispatches.select { |x| x[:batch] == i }.inject(0.0) { |t, x| t + x[:time_us] }
+  end
+  assert_true(CLOCK == :gpu ? "a batch's dispatch times add up to its time on the GPU"
+                            : "a batch's dispatch times add up to its wait",
+              busy.size == sums.size && (0...sums.size).all? { |i| busy[i] && near?(busy[i], sums[i]) },
+              [busy, sums].inspect)
+  if CLOCK == :gpu
+    assert_true("with timestamps, a batch's GPU time fits in the host's wait for it",
+                prof.waits.all? { |w| w[:gpu_us] <= w[:time_us] + 0.01 }, prof.waits.inspect)
+  end
+  table = prof.table
+  assert_true("the table lists each operation, the waits and the transfers",
+              ["axpy", "half-plus", "inc", "buffer", "sync", "profile", "32"].all? { |w| table.include?(w) },
+              table)
+  puts table
+
+  slices = check_trace("the trace is Chrome trace JSON", prof)
+  if slices
+    names = lambda { |cat| slices.select { |s| s["cat"] == cat }.map { |s| s["name"] } }
+    assert_true("the trace has a slice for each dispatch, named by its label", names.call("dispatch") == labels,
+                names.call("dispatch").inspect)
+    wait_tids = slices.select { |s| s["cat"] == "wait" }.map { |s| s["tid"] }.uniq
+    assert_true("and one for each wait, on a track of its own",
+                names.call("wait") == ["wait (buffer)", "wait (sync)", "wait (profile)"] && wait_tids.size == 1 &&
+                  slices.none? { |s| s["cat"] != "wait" && s["tid"] == wait_tids[0] },
+                names.call("wait").inspect)
+    assert_true("and one for each transfer, with its bytes",
+                slices.select { |s| s["cat"] == "transfer" }.map { |s| s["args"]["bytes"] } == [20, 12])
+    block = slices.find { |s| s["name"] == "GPU.profile" }
+    gpu = slices.select { |s| s["cat"] == "dispatch" }
+    assert_true("ts and dur are in microseconds: the block's slice lasts #time_us, and a dispatch's its time_us",
+                block && near?(block["dur"], prof.time_us) &&
+                  (0...gpu.size).all? { |i| near?(gpu[i]["dur"], prof.dispatches[i][:time_us]) },
+                [block, prof.time_us].inspect)
+    assert_true("the slices of each track nest or follow one another", slices_nest?(slices))
+    assert_true("a batch's dispatches lie within the wait for it, or end with it",
+                (0...prof.waits.size).all? do |i|
+                  wt = slices.select { |s| s["cat"] == "wait" }[i]
+                  gpu.select { |s| s["args"]["batch"] == i }.all? do |s|
+                    s["ts"] + 0.0005 >= wt["ts"] && (CLOCK == :gpu || s["ts"] + s["dur"] <= wt["ts"] + wt["dur"] + 0.0005)
+                  end
+                end)
+  end
+
+  frozen = prof.dispatches.size
+  T.inc(tail).read
+  assert_true("a profile does not change after its block", prof.dispatches.size == frozen && prof.trace == prof.trace)
+  T.inc(tail)
+  T.inc(tail)
+  quiet = GPU.profile {}
+  assert_true("work recorded outside any block is not recorded, though it runs when a block starts",
+              quiet.dispatches.empty? && quiet.waits.empty? && T.pending == 0, quiet.inspect)
+
+  # Without timestamps: each batch's wait in equal shares.
+  cpu = GPU.profile(timestamps: false) { T.inc(T.inc(T.inc(B.floats(4).write([0, 0, 0, 0])))).read }
+  shares = cpu.dispatches.map { |x| x[:time_us] }
+  assert_true("timestamps: false gives each dispatch an equal share of its batch's wait",
+              cpu.clock == :cpu && cpu.dispatches.all? { |x| x[:clock] == :cpu } && shares.size == 3 &&
+                shares.all? { |t| near?(t, shares[0]) } &&
+                near?(shares.inject(0.0) { |a, t| a + t }, cpu.waits[0][:time_us]) &&
+                cpu.waits[0][:gpu_us].nil?, [shares, cpu.waits].inspect)
+  assert_true("and the table and the trace say so",
+              cpu.table.include?("CPU-side time") && cpu.table.include?("timestamps: false") &&
+                cpu.trace.include?("CPU-side time"))
+  check_trace("the trace with CPU-side time is Chrome trace JSON too", cpu)
+
+  # One profile over many batches.
+  many = GPU.profile do
+    acc = B.floats(4).write([0, 0, 0, 0])
+    600.times { acc = T.axpy(acc, one, 1.0) }
+    acc.read
+  end
+  mw = many.waits.map { |w| [w[:reason], w[:dispatches]] }
+  assert_true("a profile spans every batch its block runs: a full descriptor pool ends two of them",
+              mw == [[:descriptor_sets, 256], [:descriptor_sets, 256], [:buffer, 88]], mw.inspect)
+  assert_true("and every one of the 600 dispatches has its batch and its time",
+              many.dispatches.size == 600 && many.dispatches.all? { |x| x[:batch] && x[:time_us] } &&
+                many.dispatches.map { |x| x[:batch] }.uniq == [0, 1, 2], many.dispatches.size.to_s)
+  push = GPU.profile do
+    acc4 = B.floats(4).write([0, 0, 0, 0])
+    129.times { acc4 = T.blend(acc4, acc4, acc4, w, 1.0, [0, 0, 0, 0]) }
+    acc4.read
+  end
+  pw = push.waits.map { |x| [x[:reason], x[:dispatches]] }
+  assert_true("and a batch ended by its push-constant budget",
+              pw == [[:push_constants, 128], [:buffer, 1]], pw.inspect)
+  GPU.sync_mode = :eager
+  eager = GPU.profile { T.inc(T.inc(B.floats(2).write([1, 2]))) }
+  GPU.sync_mode = :deferred
+  ew = eager.waits.map { |x| [x[:reason], x[:dispatches]] }
+  assert_true("in :eager mode, each dispatch is a batch and a wait", ew == [[:eager, 1], [:eager, 1]], ew.inspect)
+
+  # A profile inside another.
+  inner = nil
+  outer = GPU.profile do
+    T.inc(tail).read
+    inner = GPU.profile { T.axpy(x, y, 1.0).read }
+    T.inc(tail).read
+  end
+  assert_true("a profile inside another records its own block",
+              inner.dispatches.map { |x| [x[:label], x[:batch]] } == [["axpy", 0]], inner.dispatches.inspect)
+  assert_true("and the outer one records all of its block, the inner one's included",
+              outer.dispatches.map { |x| [x[:label], x[:batch]] } == [["inc", 0], ["axpy", 1], ["inc", 2]],
+              outer.dispatches.inspect)
+
+  # An exception with a dispatch pending.
+  assert_raise_with("an exception in the block goes on, with a dispatch pending", ArgumentError, "stop") do
+    GPU.profile { T.inc(tail); raise ArgumentError, "stop" }
+  end
+  assert_true("the profile has ended, and the dispatch still waits", !GPU.profiling? && T.pending == 1)
+  after = GPU.profile { T.axpy(x, y, 1.0).read }
+  assert_true("the next profile records only its own block",
+              after.dispatches.map { |x| x[:label] } == ["axpy"], after.dispatches.inspect)
+  assert_raise("a GPU::OutOfMemoryError from the device in the block keeps its class", GPU::OutOfMemoryError) do
+    GPU.profile { B.typed(0, [1 << 20, 1 << 28]) }
+  end
+  assert_true("and the profile has ended", !GPU.profiling?)
 else
   puts
   puts "SKIP the C API tests: this mruby was built without test/capi (see the top of this file)"

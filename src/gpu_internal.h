@@ -42,6 +42,7 @@ typedef struct gpu_rt_buffer {
   uint32_t ndim;       /* 1 .. GPU_RT_MAX_DIMS */
   uint32_t shape[GPU_RT_MAX_DIMS];  /* extents; 0 past ndim */
   size_t count;        /* elements: the product of the extents, size / element size */
+  uint64_t profile_mapped;  /* host ns when a GPU.profile block mapped it; 0 = not */
 } GpuBuffer;
 
 /* The data type of every Ruby object that owns a GpuBuffer (GPU::NArray and
@@ -230,6 +231,19 @@ GpuLayout *gpu_layout_get(uint32_t storage_buffers, uint32_t uniform_buffers,
 VkResult gpu_create_pipeline(const uint32_t *code, size_t size, const GpuLayout *layout,
                              VkPipeline *out);
 
+/* Why a batch is run. GPU.profile reports it for each wait. */
+typedef enum {
+  GPU_FLUSH_SYNC = 0,        /* GPU.sync, gpu_rt_sync */
+  GPU_FLUSH_BUFFER,          /* a buffer the batch uses is mapped or synced (gpu_sync_buffer) */
+  GPU_FLUSH_DESC_SETS,       /* the descriptor pool is full, or too small for a new layout */
+  GPU_FLUSH_PUSH_CONSTANTS,  /* the batch's push-constant budget (GPU_BATCH_PUSH_BYTES) */
+  GPU_FLUSH_EAGER,           /* GPU.sync_mode is :eager: after every dispatch */
+  GPU_FLUSH_SYNC_MODE,       /* GPU.sync_mode = :eager was set */
+  GPU_FLUSH_PROFILE,         /* a GPU.profile block starts or ends */
+  GPU_FLUSH_QUERIES,         /* the profiler's timestamp queries are used up */
+  GPU_FLUSH_REASON_COUNT
+} GpuFlushReason;
+
 /* Record one compute dispatch of `pipeline` (created against `layout`) over
  * the layout's storage buffers `bufs` and uniform buffers `uniforms`, each in
  * binding order. Nothing is submitted here unless GPU.sync_mode is :eager;
@@ -243,8 +257,8 @@ void dispatch_pipeline(mrb_state *mrb, VkPipeline pipeline, const GpuLayout *lay
 
 /* Submit everything recorded so far, wait for it, and reset for the next batch.
  * Also frees buffers parked in the graveyard. Safe to call with nothing
- * pending. */
-void gpu_flush(mrb_state *mrb);
+ * pending. `why` is what GPU.profile reports for the wait. */
+void gpu_flush(mrb_state *mrb, GpuFlushReason why);
 
 /* Flush only if the pending batch references `buf`. Every host-side read or
  * write of a buffer goes through this (map_buffer calls it). */
@@ -300,5 +314,54 @@ void gpu_pipelines_sweep(mrb_state *mrb);
 /* Destroy every pipeline's Vulkan object. Called by gpu_shutdown before the
  * device goes. */
 void gpu_pipelines_shutdown(mrb_state *mrb);
+
+/* ---- The profiler (gpu_profile.c) ----
+ *
+ * GPU.profile { ... } records what the batch does while the block runs. The
+ * core calls the hooks below only while gpu_profiling is set, so with no
+ * profile running the profiler costs a test of that int at each hook: no
+ * clock is read, nothing is allocated and no Vulkan command is added. */
+extern int gpu_profiling;
+
+/* Timestamp queries in the profiler's pool: one at the start of a batch and
+ * one after each dispatch. A batch holds at most GPU_MAX_DESC_SETS
+ * dispatches, because each takes a descriptor set, so a full batch needs one
+ * query more than that. One more again makes the descriptor sets always run
+ * out first: gpu_profile_batch_full() is a guard for a future change of
+ * either number, and does not end a batch today. */
+#define GPU_PROFILE_QUERIES (GPU_MAX_DESC_SETS + 2)
+
+/* The host clock the profiler uses, in nanoseconds (CLOCK_MONOTONIC). */
+uint64_t gpu_profile_now(void);
+
+/* A batch starts recording into `cmd`: reset the queries and write the first
+ * timestamp. */
+void gpu_profile_batch_begin(VkCommandBuffer cmd);
+
+/* The batch being recorded has no timestamp query left for one more
+ * dispatch, so it must run first. */
+int gpu_profile_batch_full(void);
+
+/* A dispatch was just recorded into `cmd`, as dispatch `index` of the batch
+ * (0 for the first). Writes its timestamp and logs it. `record_start` is when
+ * the host started to record it. */
+void gpu_profile_dispatch(VkCommandBuffer cmd, uint32_t index, const char *label,
+                          uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                          uint64_t record_start);
+
+/* The batch has run (or failed to, when `ok` is 0): the host waited for it
+ * from `start` to `end`. Reads its timestamps and places its dispatches in
+ * time. */
+void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, int ok);
+
+/* A host transfer: a buffer of `bytes` bytes was mapped from `start` to `end`. */
+void gpu_profile_transfer(VkDeviceSize bytes, uint64_t start, uint64_t end);
+
+/* Destroy the query pool and drop whatever is recorded. Called by
+ * gpu_shutdown before the device goes. */
+void gpu_profile_shutdown(void);
+
+/* GPU.profile, GPU.profiling? and the class GPU::Profile. */
+void gpu_profile_define(mrb_state *mrb, struct RClass *gpu);
 
 #endif
