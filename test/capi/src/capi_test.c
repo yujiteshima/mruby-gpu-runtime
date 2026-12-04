@@ -72,6 +72,16 @@ static mrb_value t_require_api(mrb_state *mrb, mrb_value self) {
   return mrb_true_value();
 }
 
+/* Whether this file was compiled with __FILE_NAME__, which gpu_rt_require
+ * then uses instead of __FILE__. */
+static mrb_value t_file_name_macro(mrb_state *mrb, mrb_value self) {
+#ifdef __FILE_NAME__
+  return mrb_true_value();
+#else
+  return mrb_false_value();
+#endif
+}
+
 static mrb_value t_ready(mrb_state *mrb, mrb_value self) {
   return mrb_bool_value(gpu_rt_context_ready(mrb));
 }
@@ -678,6 +688,7 @@ void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   struct RClass *t = mrb_define_module(mrb, "GPURuntimeTest");
   mrb_define_module_function(mrb, t, "api_version", t_api_version, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "require_api", t_require_api, MRB_ARGS_REQ(2));
+  mrb_define_module_function(mrb, t, "file_name_macro?", t_file_name_macro, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "ready?", t_ready, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "device_info", t_device_info, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "features", t_features, MRB_ARGS_NONE());

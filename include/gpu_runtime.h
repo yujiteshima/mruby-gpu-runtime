@@ -106,9 +106,19 @@ extern "C" {
  * calling source file, and prints the same line on stderr, because mruby 3.4
  * drops an exception raised while gems are initialised.
  *
+ * The file is named without its directory where the compiler has
+ * __FILE_NAME__ (clang 9 and later, GCC 12 and later), so the path of the
+ * gem's source tree is not built into the binary. Older compilers pass
+ * __FILE__, the path the source was compiled from.
+ *
  * It does not start the device. */
+#ifdef __FILE_NAME__
+#define gpu_rt_require(mrb, major, minor) \
+  gpu_rt_require_at((mrb), (major), (minor), __FILE_NAME__)
+#else
 #define gpu_rt_require(mrb, major, minor) \
   gpu_rt_require_at((mrb), (major), (minor), __FILE__)
+#endif
 void gpu_rt_require_at(mrb_state *mrb, int major, int minor, const char *file);
 
 /* ---- Handles ----

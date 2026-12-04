@@ -43,7 +43,7 @@ env:
   TEST_GEMS: test/capi
 
   # The SPIR-V this repository ships: file patterns relative to the repository
-  # root, separated by spaces. The "Validate the SPIR-V" job runs spirv-val on
+  # root, separated by spaces. The "Check the SPIR-V" job runs spirv-val on
   # every file they match, and fails if a pattern matches nothing.
   #
   # - A file whose name ends in .spv is a SPIR-V binary.
@@ -58,12 +58,26 @@ env:
   # Vulkan 1.1.
   SPIRV_TARGET_ENV: vulkan1.1
 
-  # A shell command that creates the files of SPIRV_FILES, run from the
-  # repository root before spirv-val, for a gem that compiles its shaders
-  # instead of committing the SPIR-V (for example 'make -C shader').
-  # glslangValidator and make are installed. Empty here: the headers are
-  # committed.
-  SHADER_BUILD: ''
+  # A shell command, run from the repository root, that writes the files of
+  # SPIRV_FILES from the shader sources (for example 'make -C shader'). The
+  # "Check the SPIR-V" job deletes those files, runs this command with the
+  # glslang of GLSLANG_VERSION, and fails if git then sees any difference: a
+  # file that no longer matches its source, a file that is not committed, or a
+  # file that the command no longer writes. Files that git ignores are not
+  # compared, so a gem that builds its SPIR-V instead of committing it can use
+  # this too. glslangValidator and make are installed.
+  #
+  # Leave it empty (SHADER_BUILD: '') when the SPIR-V has no source in the
+  # repository. The job then only runs spirv-val.
+  SHADER_BUILD: make -C test/capi/shader
+
+  # The glslang release that SHADER_BUILD runs with: a release of
+  # https://github.com/KhronosGroup/glslang, and the sha256 of its
+  # glslang-<version>-linux-x86_64-release.tar.gz. Committed headers must be
+  # made with this version: glslangValidator writes its version into each
+  # header, and another version may also compile a shader differently.
+  GLSLANG_VERSION: '16.6.0'
+  GLSLANG_SHA256: 2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce
 
   # Gems that build on this one. Each line adds one suite, which builds those
   # gems on top of this checkout and runs their tests, so a change here that
@@ -108,10 +122,13 @@ jobs:
           echo "$suites" | jq .
           echo "suites=$suites" >> "$GITHUB_OUTPUT"
 
-  # spirv-val checks the shaders against the SPIR-V and Vulkan rules. A driver
-  # does not have to: it may accept an invalid module and misbehave later.
+  # Two checks on the SPIR-V the repository ships. SHADER_BUILD writes it
+  # again from the shader sources, and the result must be what is committed,
+  # so a header cannot fall behind its .comp. Then spirv-val checks it against
+  # the SPIR-V and Vulkan rules. A driver does not have to: it may accept an
+  # invalid module and misbehave later.
   spirv:
-    name: Validate the SPIR-V
+    name: Check the SPIR-V
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -121,12 +138,68 @@ jobs:
         if: env.SPIRV_FILES != ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends spirv-tools glslang-tools make ruby
+          sudo apt-get install -y --no-install-recommends spirv-tools make ruby
           spirv-val --version
 
-      - name: Build the shaders
+      - name: Install glslang ${{ env.GLSLANG_VERSION }}
         if: env.SPIRV_FILES != '' && env.SHADER_BUILD != ''
-        run: bash -c "$SHADER_BUILD"
+        run: |
+          # Khronos's own build, not Ubuntu's glslang-tools (15.1.0 on Ubuntu
+          # 24.04): the headers must come out exactly as they were committed.
+          tarball="glslang-$GLSLANG_VERSION-linux-x86_64-release.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG_VERSION/$tarball"
+          echo "$GLSLANG_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/glslang"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/glslang"
+          version=$("$RUNNER_TEMP/glslang/bin/glslangValidator" --version | head -1)
+          echo "$version"
+          case "$version" in
+            *":$GLSLANG_VERSION") ;;
+            *) echo "::error::$tarball reports '$version', not $GLSLANG_VERSION"; exit 1 ;;
+          esac
+          echo "$RUNNER_TEMP/glslang/bin" >> "$GITHUB_PATH"
+
+      - name: Build the shaders and compare them with the commit
+        if: env.SPIRV_FILES != '' && env.SHADER_BUILD != ''
+        shell: bash
+        run: |
+          # Delete the files first. SHADER_BUILD then writes every one of them
+          # (make would skip a header that is newer than its .comp), and a file
+          # that it no longer writes shows up as deleted.
+          set -f; patterns=($SPIRV_FILES); set +f
+          for pattern in "${patterns[@]}"; do
+            while IFS= read -r file; do
+              [ -n "$file" ] && rm -f -- "$file"
+            done <<< "$(compgen -G "$pattern" || true)"
+          done
+          bash -c "$SHADER_BUILD"
+
+          changes=$(git status --porcelain --untracked-files=all)
+          if [ -z "$changes" ]; then
+            echo "$SHADER_BUILD, with glslang $GLSLANG_VERSION, writes the committed SPIR-V again unchanged" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git --no-pager diff --stat
+          while IFS= read -r line; do
+            status=${line:0:2}
+            file=${line:3}
+            case "$status" in
+              '??') echo "::error file=$file::$file is written by SHADER_BUILD but not committed. Commit it." ;;
+              ' D') echo "::error file=$file::$file is committed, but SHADER_BUILD no longer writes it. Delete it, or restore its source." ;;
+              *)
+                # A header whose first line alone differs was made by another
+                # glslang version: that line is "// <version>".
+                if [[ "$file" != *.spv ]] &&
+                   [ "$(git show "HEAD:$file" | tail -n +2)" = "$(tail -n +2 "$file")" ]; then
+                  echo "::error file=$file::Only the first line of $file differs: it was made with another glslang version. Make it again with glslang $GLSLANG_VERSION, or change GLSLANG_VERSION and make every header again."
+                else
+                  echo "::error file=$file::$file does not match its source. Run '$SHADER_BUILD' with glslang $GLSLANG_VERSION, and commit the result."
+                fi
+                ;;
+            esac
+          done <<< "$changes"
+          exit 1
 
       - name: Run spirv-val
         if: env.SPIRV_FILES != ''
@@ -197,8 +270,9 @@ jobs:
             mesa-vulkan-drivers libvulkan-dev glslang-tools vulkan-tools
           # GitHub-hosted runners have no GPU, so Vulkan runs on lavapipe, Mesa's CPU
           # implementation. Its ICD file is lvp_icd.x86_64.json on x64 and
-          # lvp_icd.json on arm64. glslang-tools is for gems that compile shaders,
-          # at build time (mruby-gpu-narray) or at run time (mruby-gpu-kernel).
+          # lvp_icd.json on arm64. glslang-tools is for gems that compile shaders
+          # when the program runs (mruby-gpu-kernel). A gem that commits its
+          # SPIR-V as headers needs no glslang to build.
           echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> "$GITHUB_ENV"
 
       - name: Show the Vulkan device

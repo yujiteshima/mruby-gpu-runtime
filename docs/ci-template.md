@@ -20,7 +20,7 @@ Every suite runs on every mruby version and runner. Each job:
 
 The job summary shows the test counts of each job.
 
-One more job, `Validate the SPIR-V`, runs once, not per suite. It runs `spirv-val` on the SPIR-V the repository ships (`SPIRV_FILES`) and fails if a module is rejected.
+One more job, `Check the SPIR-V`, runs once, not per suite. It makes the SPIR-V the repository ships (`SPIRV_FILES`) again from the shader sources (`SHADER_BUILD`), with a fixed glslang release, and fails if the result differs from what is committed. Then it runs `spirv-val` on that SPIR-V and fails if a module is rejected.
 
 ## How to copy it
 
@@ -35,7 +35,9 @@ One more job, `Validate the SPIR-V`, runs once, not per suite. It runs `spirv-va
    | `TEST_GEMS` | test-only gems inside your repository, listed in every suite | `test/capi` |
    | `SPIRV_FILES` | the SPIR-V your repository ships, for `spirv-val` | `test/capi/src/*_spv.h` |
    | `SPIRV_TARGET_ENV` | what `spirv-val` validates against | `vulkan1.1` |
-   | `SHADER_BUILD` | a command that creates the files of `SPIRV_FILES`, if they are not committed | `''` |
+   | `SHADER_BUILD` | a command that writes the files of `SPIRV_FILES` from the shader sources | `make -C test/capi/shader` |
+   | `GLSLANG_VERSION` | the glslang release that `SHADER_BUILD` runs with | `'16.6.0'` |
+   | `GLSLANG_SHA256` | the sha256 of that release's Linux x86_64 tarball | `2c34071f…191ce` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray and mruby-gpu-kernel |
 
 3. Nothing else needs to change. The matrix of mruby versions and runners is in the `test` job, if you need a different one.
@@ -58,9 +60,12 @@ Gems that exist only for the tests and live inside your repository: directories 
 
 This repository uses `TEST_GEMS: test/capi`. That gem gives `test/runtime_test.rb` a way to call the C API, and building it in every suite shows that it builds next to the downstream gems. A gem with no test-only gems sets `TEST_GEMS: ''`.
 
-### `SPIRV_FILES`, `SPIRV_TARGET_ENV` and `SHADER_BUILD`
+### `SPIRV_FILES`, `SPIRV_TARGET_ENV`, `SHADER_BUILD` and the glslang version
 
-A Vulkan driver does not have to check the SPIR-V it is given. It may accept an invalid module and misbehave later, and drivers differ in what they accept. `spirv-val`, from SPIRV-Tools, checks a module against the SPIR-V rules and the rules of one Vulkan version, so the `Validate the SPIR-V` job finds a bad shader on every pull request, on no device at all.
+The `Check the SPIR-V` job checks two things on every pull request, on no device at all:
+
+1. **The committed SPIR-V matches its source.** A GPU gem commits its shaders as SPIR-V headers, so that it builds without glslang (see [Shaders in a GPU gem](../README.md#shaders-in-a-gpu-gem)). After a `.comp` is edited, its header has to be written again and committed with it. The job writes every header again and compares.
+2. **The SPIR-V is valid.** A Vulkan driver does not have to check the SPIR-V it is given. It may accept an invalid module and misbehave later, and drivers differ in what they accept. `spirv-val`, from SPIRV-Tools, checks a module against the SPIR-V rules and the rules of one Vulkan version.
 
 `SPIRV_FILES` lists file patterns relative to the repository root, separated by spaces. The job fails if a pattern matches no file.
 
@@ -69,16 +74,41 @@ A Vulkan driver does not have to check the SPIR-V it is given. It may accept an 
 
 `SPIRV_TARGET_ENV` is passed to `spirv-val --target-env`. mruby-gpu-runtime creates its Vulkan instance for Vulkan 1.1, so the value is `vulkan1.1`.
 
-`SHADER_BUILD` is for a gem that compiles its shaders when it is built and does not commit the SPIR-V. It is a shell command, run from the repository root before `spirv-val`, and `glslangValidator` and `make` are installed for it. For example:
+`SHADER_BUILD` is a shell command, run from the repository root, that writes the files of `SPIRV_FILES` from the shader sources. `glslangValidator` (the version below) and `make` are installed for it. The job:
+
+1. deletes every file that `SPIRV_FILES` matches, so that the command writes each one again (`make` would skip a header that is newer than its `.comp`);
+2. runs `SHADER_BUILD`;
+3. fails if `git status` then shows any change, and says for each file what to do:
+
+   | `git status` | Meaning |
+   |---|---|
+   | modified | The file no longer matches its source: run `SHADER_BUILD` and commit the result. If only the first line of a header differs, the header was made with another glslang version. |
+   | new (untracked) | `SHADER_BUILD` writes a file that is not committed, for example the header of a new `.comp`. |
+   | deleted | A committed file that `SHADER_BUILD` no longer writes, for example the header of a `.comp` that was removed. |
+
+`SHADER_BUILD` must write nothing else that git sees. Files that git ignores are not compared, so a gem that builds its SPIR-V instead of committing it (with `shader/*.spv` in `.gitignore`, say) can use the same command: the job then only builds the files for `spirv-val`.
+
+This repository uses:
 
 ```yaml
-SPIRV_FILES: shader/*.spv
-SHADER_BUILD: make -C shader
+SPIRV_FILES: test/capi/src/*_spv.h
+SHADER_BUILD: make -C test/capi/shader
 ```
 
-This repository commits its SPIR-V, the shaders of `test/capi`, as headers, so it uses `SPIRV_FILES: test/capi/src/*_spv.h` and `SHADER_BUILD: ''`. A gem that ships no SPIR-V sets `SPIRV_FILES: ''`, and the job then does nothing.
+A gem whose SPIR-V has no source in the repository sets `SHADER_BUILD: ''`, and the job only runs `spirv-val`. A gem that ships no SPIR-V sets `SPIRV_FILES: ''`, and the job then does nothing.
 
-The job validates the SPIR-V in the repository. It does not validate SPIR-V that a gem generates when the program runs, as mruby-gpu-kernel does.
+`GLSLANG_VERSION` and `GLSLANG_SHA256` fix the glslang that `SHADER_BUILD` runs with. The job downloads `glslang-<version>-linux-x86_64-release.tar.gz` from the [KhronosGroup/glslang releases](https://github.com/KhronosGroup/glslang/releases), checks its sha256, and puts its `bin` first on `PATH`. The version must be the one the committed headers were made with: `glslangValidator --vn` writes its version into the first line of each header (`// 1116.6.0` is generator 11, glslang 16.6.0), and another version may also compile a shader differently. Ubuntu's `glslang-tools` is not used for this: it is 15.1.0 on Ubuntu 24.04.
+
+This repository uses glslang 16.6.0, which Homebrew also had on 2026-12-02. The sha256 is the one GitHub lists for the release asset, and the same as `shasum -a 256` of the downloaded file:
+
+```yaml
+GLSLANG_VERSION: '16.6.0'
+GLSLANG_SHA256: 2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce
+```
+
+To move to another version, change both values, write every header again with that version, and commit the workflow and the headers together. GitHub shows the sha256 of each release asset; `gh api repos/KhronosGroup/glslang/releases/tags/<version> --jq '.assets[] | select(.name | endswith("linux-x86_64-release.tar.gz")) | .digest'` prints it.
+
+The job checks the SPIR-V in the repository. It does not check SPIR-V that a gem generates when the program runs, as mruby-gpu-kernel does.
 
 To run the same check by hand on an embedded module:
 
