@@ -156,6 +156,8 @@ What is recorded:
 
 With no profile running, the runtime tests one flag at each place it would record something: no clock is read, nothing is allocated, and no command is added to the batch. Inside a profile, each dispatch adds a timestamp write, and each batch a query-pool reset and one `vkGetQueryPoolResults`.
 
+Timestamps can make the wait longer. On a Raspberry Pi 5, three runs each of a 4M-element `(a * 2 + 1 - 3 + 4).head(8)` waited about 4.5 ms (14%) longer with timestamps on V3D (Mesa V3DV), and about 8.5 ms (18%) longer on llvmpipe. Runs of the same block vary a lot, by up to 11 ms, so to see what timestamps cost on a device, run the block several times with and without `timestamps: false`.
+
 ## Depending on it
 
 mruby-gpu-narray builds on this gem, and mruby-gpu-kernel and the coming image and camera gems will too. Until this gem is on mgem-list, such a gem names the GitHub repository and the branch in its `mrbgem.rake`:
