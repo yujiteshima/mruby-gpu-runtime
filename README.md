@@ -156,7 +156,7 @@ What is recorded:
 
 With no profile running, the runtime tests one flag at each place it would record something: no clock is read, nothing is allocated, and no command is added to the batch. Inside a profile, each dispatch adds a timestamp write, and each batch a query-pool reset and one `vkGetQueryPoolResults`.
 
-Timestamps can make the wait longer. On a Raspberry Pi 5, three runs each of a 4M-element `(a * 2 + 1 - 3 + 4).head(8)` waited about 4.5 ms (14%) longer with timestamps on V3D (Mesa V3DV), and about 8.5 ms (18%) longer on llvmpipe. Runs of the same block vary a lot, by up to 11 ms, so to see what timestamps cost on a device, run the block several times with and without `timestamps: false`.
+Timestamps may make the wait longer, but on the devices measured so far the difference is small next to the spread between runs. On a Raspberry Pi 5 with V3D (Mesa V3DV), six runs each of a 4M-element `(a * 2 + 1 - 3 + 4).head(8)`, on two days, waited 37.0 ms on average with timestamps and 36.0 ms without, while single runs ranged from 30 to 42 ms. On llvmpipe, three runs each waited about 8.5 ms (18%) longer with timestamps. To see what timestamps cost on a device, run the block several times with and without `timestamps: false`.
 
 ## Depending on it
 
