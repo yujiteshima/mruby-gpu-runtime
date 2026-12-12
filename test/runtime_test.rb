@@ -1487,13 +1487,26 @@ if Object.const_defined?(:GPURuntimeTest)
   # GC freed wait for their batch, and the batch is run for them.
   x1 = B.floats(n).write(Array.new(n, 1.0))
   base = settle.call
-  GPU.gc_threshold = 3 * per
-  GPU.memory_limit = base + 3 * per
+  # The early GC counts the growth from the last GC that the runtime
+  # started. Start one now, with a creation that cannot fit, so that the
+  # growth counts from here.
+  GPU.memory_limit = base
+  begin
+    B.floats(n)
+  rescue GPU::OutOfMemoryError
+  end
+  # A threshold of four buffers, so that it is not raised to four times the
+  # new buffer, and the limit full with the four of the batch. The fifth
+  # creation is then past the threshold by more than a buffer, and the three
+  # that the GC frees are less than a threshold's worth.
+  GPU.gc_threshold = 4 * per
+  GPU.memory_limit = base + 4 * per
   y = nil
   1.times do
     t1 = T.axpy(x1, x1, 1.0)
     t2 = T.axpy(t1, x1, 1.0)
-    y  = T.axpy(t2, x1, 1.0)                   # all three recorded; t1 and t2 are garbage after the block
+    t3 = T.axpy(t2, x1, 1.0)
+    y  = T.axpy(t3, x1, 1.0)                   # all four recorded; t1, t2 and t3 are garbage after the block
   end
   m0 = GPU.memory
   z = begin
@@ -1503,7 +1516,7 @@ if Object.const_defined?(:GPURuntimeTest)
   end
   m1 = GPU.memory
   assert_true("a creation that fails after an early GC runs the batch for the freed buffers, and succeeds",
-              !z.is_a?(Exception) && T.pending == 0 && y.read[n - 1] == 4.0 &&
+              !z.is_a?(Exception) && T.pending == 0 && y.read[n - 1] == 5.0 &&
               (!lazy || (m1[:gc_runs] == m0[:gc_runs] + 1 && m1[:gc_retries] == m0[:gc_retries])),
               "#{z.inspect}, #{m0.inspect} -> #{m1.inspect}")
   x1 = y = z = nil
