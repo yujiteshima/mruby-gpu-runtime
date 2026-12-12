@@ -144,6 +144,7 @@ typedef enum gpu_core_error_kind {
   GPU_CORE_RUNTIME,          /* RuntimeError */
   GPU_CORE_IO,               /* SystemCallError where the form has it, else RuntimeError */
   GPU_CORE_CAMERA,           /* GPU::Camera::Error */
+  GPU_CORE_NO_MEMORY,        /* NoMemoryError: no host memory for a buffer or a pipeline handle */
   GPU_CORE_KIND_COUNT
 } gpu_core_error_kind;
 
