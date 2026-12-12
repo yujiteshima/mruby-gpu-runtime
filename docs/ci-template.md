@@ -159,7 +159,7 @@ The `spin test` job, on `ubuntu-24.04` and `ubuntu-24.04-arm`:
 
 A gem without a binding for Spinel sets `SPIN_TEST_DIR: ''` and `TWIN_TESTS: ''`, which skips the steps.
 
-Move `SPINEL_COMMIT` in a pull request of its own: the first run after a move builds Spinel, and later runs restore it from the cache.
+Move `SPINEL_COMMIT` in a pull request of its own: the first run after a move builds Spinel (6.5 minutes on these runners, on 2026-12-13), and later runs restore it from the cache.
 
 ### `DOWNSTREAM`
 
