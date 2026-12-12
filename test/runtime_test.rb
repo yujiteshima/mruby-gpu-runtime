@@ -1334,18 +1334,33 @@ if Object.const_defined?(:GPURuntimeTest)
   assert_true("and it works as a new buffer does", T.inc(again.write(Array.new(n, 2.0))).read[n - 1] == 3.0)
   other = uniform = again = nil
 
-  # A buffer that a recorded dispatch uses goes to the pool after its batch.
+  # A buffer that a recorded dispatch uses is not handed out while the
+  # batch is only recorded: it goes to the pool after the batch has run.
   empty_pool.call
   x1 = B.floats(n).write(Array.new(n, 1.0))
-  m0 = GPU.memory
-  results = (0...12).map do
-    GC.start                                   # frees the last round's temporary, which the batch may still use
-    T.axpy(T.axpy(x1, x1, 1.0), x1, 1.0).read[n - 1]   # two new buffers, one batch
+  wrong = []
+  recorded = 0
+  after_batch = 0
+  8.times do |round|
+    y = nil
+    1.times do
+      t = T.axpy(x1, x1, 1.0)                  # t = 2, recorded
+      y = T.axpy(t, x1, 1.0)                   # y = t + 1 = 3, recorded; it reads t
+    end
+    GC.start                                   # t is garbage now, and the batch has not run
+    recorded += 1 if T.pending == 2
+    z = B.floats(n).write(Array.new(n, 100.0)) # the same size as t, written by the host at once
+    yv = y.read                                # runs the batch
+    zv = z.read
+    wrong << round unless yv[0] == 3.0 && yv[n - 1] == 3.0 && zv[0] == 100.0 && zv[n - 1] == 100.0
+    h0 = GPU.memory[:pool_hits]
+    w = B.floats(n)                            # now t waits in the pool
+    after_batch += 1 if GPU.memory[:pool_hits] == h0 + 1
+    y = z = w = nil
   end
-  m1 = GPU.memory
-  assert_true("temporaries of a batch are used again by the next ones, and the results are right",
-              results == [3.0] * 12 && m1[:pool_hits] - m0[:pool_hits] >= 20,
-              "#{results.inspect}, #{m1[:pool_hits] - m0[:pool_hits]} from the pool")
+  assert_true("a buffer of the size of one that recorded work still uses does not get its memory",
+              wrong.empty? && recorded == 8, "wrong rounds #{wrong.inspect}, #{recorded} of 8 batches were still recorded")
+  assert_true("and after the batch has run, the next buffer of that size does", after_batch == 8, "#{after_batch} of 8")
   x1 = nil
 
   # A buffer left mapped by a function that raised can be mapped by its next owner.
@@ -1364,27 +1379,19 @@ if Object.const_defined?(:GPURuntimeTest)
               GPU.memory[:pool_hits] == h0 + 1 && again.write(Array.new(n, 4.0)).read[n - 1] == 4.0)
   again = nil
 
-  # The limit: the pool takes buffers beyond it, because a finalizer must
-  # not call the device hundreds of times, and each creation that follows
-  # gives two back.
+  # The limit: a freed buffer that does not fit in the pool is given back
+  # to the device.
   empty_pool.call
   GPU.pool_limit = 4 * per
   kept = (0...12).map { B.floats(n) }
   kept = nil
   settle.call
-  assert_true("12 freed buffers all wait in a pool whose limit is 4", GPU.memory[:pool_buffers] == 12, GPU.memory.inspect)
-  kept = []
-  counts = (0...6).map do
-    kept << B.floats(8)                        # another size: it takes none of them
-    GPU.memory[:pool_buffers]
-  end
-  assert_true("each creation gives two of them back to the device, until the pool is within its limit",
-              counts == [10, 8, 6, 4, 4, 4] && GPU.memory[:pool_bytes] == 4 * per, counts.inspect)
+  assert_true("of 12 freed buffers, 4 wait in a pool whose limit is 4",
+              GPU.memory[:pool_buffers] == 4 && GPU.memory[:pool_bytes] == 4 * per, GPU.memory.inspect)
   GPU.pool_limit = per
-  kept << B.floats(8)
-  assert_true("a lower limit is reached the same way", GPU.memory[:pool_buffers] == 2, GPU.memory.inspect)
+  assert_true("a lower limit gives the rest back at once", GPU.memory[:pool_buffers] == 1, GPU.memory.inspect)
   GPU.pool_limit = per - 4
-  kept << B.floats(8)
+  assert_true("also the last one", GPU.memory[:pool_buffers] == 0, GPU.memory.inspect)
   1.times { B.floats(n) }
   settle.call
   assert_true("a buffer larger than the limit does not wait in the pool", GPU.memory[:pool_buffers] == 0, GPU.memory.inspect)
@@ -1393,7 +1400,55 @@ if Object.const_defined?(:GPURuntimeTest)
   3.times { 1.times { B.floats(n) }; settle.call }
   assert_true("with GPU.pool_limit = 0 no buffer waits and none is used again",
               GPU.memory[:pool_buffers] == 0 && GPU.memory[:pool_hits] == h0, GPU.memory.inspect)
+  GPU.pool_limit = nil
+
+  # Buffers of several sizes: the oldest are given back first.
+  empty_pool.call
+  [n, 2 * n, n + 1].each do |count|            # put in this order
+    1.times { B.floats(count) }
+    settle.call
+  end
+  m0 = GPU.memory
+  GPU.pool_limit = m0[:pool_bytes] - 4          # one buffer too many
+  m1 = GPU.memory
+  first = B.floats(n)
+  m2 = GPU.memory
+  second = B.floats(2 * n)
+  third = B.floats(n + 1)
+  m3 = GPU.memory
+  assert_true("when the limit is lowered, the buffer that was put first is given back, whatever its size",
+              m0[:pool_buffers] == 3 && m1[:pool_buffers] == 2 &&
+              m2[:pool_hits] == m1[:pool_hits] && m2[:pool_misses] == m1[:pool_misses] + 1 &&
+              m3[:pool_hits] == m2[:pool_hits] + 2 && m3[:pool_buffers] == 0,
+              "#{m0.inspect} -> #{m1.inspect} -> #{m2.inspect} -> #{m3.inspect}")
+  first = second = third = nil
+  GPU.pool_limit = nil
+
+  # Many small buffers. Each counts at least 4096 bytes against the limit,
+  # and the pool keeps at most 4096 buffers.
+  empty_pool.call
+  GPU.pool_limit = 3 * 4096
+  1.times { (0...5).map { B.floats(1) } }
+  settle.call
+  m = GPU.memory
+  assert_true("a buffer of 4 bytes counts 4096 bytes against the limit",
+              m[:pool_buffers] == 3 && m[:pool_bytes] <= 3 * 4096, m.inspect)
+  GPU.pool_limit = nil
+  empty_pool.call
+  1.times { (0...5000).map { B.floats(1) } }
+  settle.call
+  assert_true("of 5000 freed buffers of one float, 4096 wait in the pool", GPU.memory[:pool_buffers] == 4096, GPU.memory.inspect)
+  # Sizes that are no longer asked for are given back after 8192 creations,
+  # two at each creation.
+  kept = []
+  8000.times { kept << B.floats(2) }
+  waiting = GPU.memory[:pool_buffers]
+  2400.times { kept << B.floats(2) }
+  assert_true("they wait through 8000 creations of another size, and are gone after 10400",
+              waiting == 4096 && GPU.memory[:pool_buffers] == 0, "#{waiting}, then #{GPU.memory[:pool_buffers]}")
   kept = nil
+  GPU.pool_limit = 0                            # give the 10400 back to the device, not to the pool
+  settle.call
   GPU.pool_limit = nil
 
   # When memory runs out, the pool is emptied before a GC is tried.
@@ -1408,6 +1463,51 @@ if Object.const_defined?(:GPURuntimeTest)
               m0[:pool_bytes] == 3 * per && m1[:pool_bytes] < per && m1[:gc_runs] == m0[:gc_runs] && big.count == 2 * n,
               "#{m0.inspect} -> #{m1.inspect}")
   big = nil
+
+  # :pool_misses counts buffers that the device created, not attempts.
+  base = settle.call
+  GPU.memory_limit = base + 2 * per
+  kept = [B.floats(n), B.floats(n)]            # the limit is full of buffers in use
+  m0 = GPU.memory
+  raised = (0...3).count do
+    begin
+      B.floats(n)
+      false
+    rescue GPU::OutOfMemoryError
+      true
+    end
+  end
+  m1 = GPU.memory
+  assert_true("three creations that fail create no buffer, take none, and count no miss",
+              raised == 3 && m1[:pool_misses] == m0[:pool_misses] && m1[:pool_hits] == m0[:pool_hits] &&
+              m1[:buffers] == m0[:buffers], "#{m0.inspect} -> #{m1.inspect}")
+  kept = nil
+
+  # An early GC, and then no memory, in one creation: the buffers that the
+  # GC freed wait for their batch, and the batch is run for them.
+  x1 = B.floats(n).write(Array.new(n, 1.0))
+  base = settle.call
+  GPU.gc_threshold = 3 * per
+  GPU.memory_limit = base + 3 * per
+  y = nil
+  1.times do
+    t1 = T.axpy(x1, x1, 1.0)
+    t2 = T.axpy(t1, x1, 1.0)
+    y  = T.axpy(t2, x1, 1.0)                   # all three recorded; t1 and t2 are garbage after the block
+  end
+  m0 = GPU.memory
+  z = begin
+    B.floats(n)                                # the early GC runs here, and the limit is full
+  rescue GPU::OutOfMemoryError => e
+    e
+  end
+  m1 = GPU.memory
+  assert_true("a creation that fails after an early GC runs the batch for the freed buffers, and succeeds",
+              !z.is_a?(Exception) && T.pending == 0 && y.read[n - 1] == 4.0 &&
+              (!lazy || (m1[:gc_runs] == m0[:gc_runs] + 1 && m1[:gc_retries] == m0[:gc_retries])),
+              "#{z.inspect}, #{m0.inspect} -> #{m1.inspect}")
+  x1 = y = z = nil
+  GPU.gc_threshold = 0
   GPU.memory_limit = nil
 
   # Buffers of a size that is no longer asked for are given back after two

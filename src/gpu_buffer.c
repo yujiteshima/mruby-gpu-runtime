@@ -99,11 +99,11 @@ const struct mrb_data_type gpu_buffer_type = {"GPU::NArray", gpu_buffer_free};
  * 0.1 ms each on a Raspberry Pi 5. A program that makes a new buffer for
  * every result pays that for each of them, and a GC that frees some hundreds
  * of buffers at once holds the program up for tens of milliseconds. So a
- * freed buffer is not given back to the device. It goes to the pool
- * (gpu_pool.c), with its memory bound, and the next buffer of the same
- * rounded size and usage takes it: no call into the kernel on either side.
- * A buffer taken from the pool has the bytes its last owner left; the
- * contents of a new buffer were undefined before, too.
+ * freed buffer is not given back to the device while the pool (gpu_pool.c)
+ * has room for it. It waits there, with its memory bound, and the next
+ * buffer of the same rounded size and usage takes it: no call into the
+ * kernel on either side. A buffer taken from the pool has the bytes its
+ * last owner left; the contents of a new buffer were undefined before, too.
  *
  * How this fits the two rules above:
  *
@@ -114,33 +114,34 @@ const struct mrb_data_type gpu_buffer_type = {"GPU::NArray", gpu_buffer_free};
  *     the pool in mem_bytes would not do: buffers would move between garbage
  *     and the pool without mem_bytes ever growing, and no GC would start.
  *
- *   - The pool has a limit (pool.limit): the step of the early GC, which is
- *     what one GC can free. gpu_pool_put never frees anything, because a
- *     finalizer calls it. What the pool holds beyond its limit is given back
- *     by gpu_pool_trim, the oldest first, at most GPU_POOL_TRIM_PER_CREATE
- *     buffers at each creation, so that the calls into the kernel are spread
- *     over the creations that follow and never come hundreds at a time.
- *     Buffers enter the pool at most as fast as buffers are created, so two
- *     at a creation keep up.
+ *   - The pool is bounded: by pool.limit, against which each buffer counts
+ *     its memory and at least a page, and by GPU_POOL_MAX_BUFFERS. The
+ *     default limit is the step of the early GC, so the pool has room for
+ *     what the buffers may grow by between two GCs. A buffer that does not
+ *     fit is given back to the device at once, in the finalizer, as every
+ *     buffer was before the pool.
  *
- *   - The same trim gives back buffers that have waited through
- *     GPU_POOL_ROUNDS GCs of the runtime without being taken: sizes that the
- *     program has stopped asking for.
+ *   - Each creation calls gpu_pool_trim, which gives back at most
+ *     GPU_POOL_TRIM_PER_CREATE buffers that have waited through
+ *     GPU_POOL_MAX_ROUNDS GCs of the runtime, or through GPU_POOL_MAX_AGE
+ *     creations, without being taken: sizes that the program has stopped
+ *     asking for. Those calls into the kernel are spread over the creations.
  *
  *   - When an allocation fails for lack of memory, the pool is emptied
  *     first and the allocation tried again; that needs no GC. Only when it
  *     fails with an empty pool does the GC run, as before. The buffers that
  *     GC frees go to the pool, so the attempt after it takes one of them,
- *     or fails, empties the pool and tries a last time.
+ *     or fails, empties the pool and tries again.
  *
  *   - GPU.memory_limit stands in for the device, so it counts both:
  *     mem_bytes + pool.bytes may not pass it. Setting it empties the pool.
  *
  * A buffer that a recorded dispatch still uses never enters the pool: it
- * waits in the graveyard, and goes to the pool after the batch has run. */
+ * waits in the graveyard, and goes to the pool after the batch has run and
+ * the host has seen its fence. */
 
-/* Buffers that one creation may give back to the device from a pool that is
- * over its limit, or that have grown old in it. */
+/* Buffers that one creation may give back to the device because they have
+ * grown old in the pool. */
 #define GPU_POOL_TRIM_PER_CREATE 2
 
 #define GPU_MIB ((VkDeviceSize)1 << 20)
@@ -157,16 +158,12 @@ void gpu_memory_configure(void) {
   if (step < GPU_GC_STEP_MIN) step = GPU_GC_STEP_MIN;
   g_ctx.mem_gc_step = g_ctx.gc_threshold_set ? g_ctx.gc_threshold : step;
 
-  /* The pool holds what one early GC can free: the step in force, or the
-   * default one when the early GC is off. A smaller limit is reached by
-   * gpu_pool_trim, a few buffers at a time; a pool that is turned off is
-   * emptied now. */
-  if (g_ctx.pool_limit_set) {
-    g_ctx.pool.limit = g_ctx.pool_limit;
-  } else {
-    g_ctx.pool.limit = g_ctx.mem_gc_step ? g_ctx.mem_gc_step : step;
-  }
-  if (g_ctx.pool.limit == 0) gpu_pool_clear(&g_ctx.pool);
+  /* The pool has room for what the buffers may grow by between two GCs:
+   * the step in force, or the default one when the early GC is off. What a
+   * pool holds beyond a new limit is given back now. */
+  VkDeviceSize limit = g_ctx.mem_gc_step ? g_ctx.mem_gc_step : step;
+  if (g_ctx.pool_limit_set) limit = g_ctx.pool_limit;
+  gpu_pool_set_limit(&g_ctx.pool, limit);
 }
 
 void gpu_memory_pool_clear(void) {
@@ -297,6 +294,7 @@ static VkResult buffer_allocate(GpuBuffer *buf, VkBufferUsageFlags vk_usage, con
   g_ctx.mem_bytes += req.size;
   g_ctx.mem_buffers++;
   if (held + req.size > g_ctx.mem_peak) g_ctx.mem_peak = held + req.size;
+  g_ctx.pool.misses++;   /* a buffer that the device created */
   return VK_SUCCESS;
 }
 
@@ -382,6 +380,13 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
         collected = 1;
         continue;
       }
+      /* The early GC above leaves freed buffers with their batch when they
+       * hold less than a step. Before giving up, run it for them. This
+       * ends: the run empties the graveyard, and only a GC fills it. */
+      if (g_ctx.graveyard_len > 0) {
+        gpu_flush(mrb, GPU_FLUSH_MEMORY);
+        continue;
+      }
     }
 
     char op[64];   /* the operation, for the message */
@@ -402,8 +407,10 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
   }
 }
 
-/* ---- Free the struct; the device buffer goes to the pool, or to the device ---- */
-void gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf) {
+/* ---- Free the struct; the device buffer goes to the pool, or to the device ----
+ *
+ * `reuse` is 0 for a buffer that must not be handed out again. */
+void gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf, int reuse) {
   /* Left mapped by a caller that raised before it could unmap. Freeing the
    * memory used to unmap it; the next owner must be able to map it. */
   if (buf->mapped) vkUnmapMemory(g_ctx.device, buf->memory);
@@ -411,7 +418,7 @@ void gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf) {
     .buffer = buf->buffer, .memory = buf->memory,
     .bytes = buf->bytes, .allocated = buf->allocated, .usage = buf->vk_usage
   };
-  if (!gpu_pool_put(&g_ctx.pool, &item)) gpu_pool_item_destroy(g_ctx.device, &item);
+  if (!reuse || !gpu_pool_put(&g_ctx.pool, &item)) gpu_pool_item_destroy(g_ctx.device, &item);
   g_ctx.mem_bytes -= buf->allocated;
   g_ctx.mem_buffers--;
   /* Whatever freed it, the runtime's GC or mruby's own: the early GC counts
@@ -446,7 +453,7 @@ void destroy_buffer(mrb_state *mrb, GpuBuffer *buf) {
     g_ctx.graveyard_bytes += buf->allocated;
     return;
   }
-  gpu_buffer_free_now(mrb, buf);
+  gpu_buffer_free_now(mrb, buf, 1);
 }
 
 /* ---- Wrap a buffer in a Ruby object of the given class ---- */

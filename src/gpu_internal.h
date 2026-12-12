@@ -296,9 +296,10 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
 void       destroy_buffer(mrb_state *mrb, GpuBuffer *buf);  /* GC finalizer + gpu_rt_buffer_release */
 
 /* Free the struct now, and put the buffer's memory in the pool, or give it
- * back to the device if the pool does not take it. The caller knows that no
- * recorded dispatch uses the buffer. */
-void       gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf);
+ * back to the device if the pool does not take it, or if `reuse` is 0. The
+ * caller knows that no recorded dispatch uses the buffer; when it cannot
+ * know that the GPU is done with it, it passes 0 for `reuse`. */
+void       gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf, int reuse);
 
 /* The step of the early GC and the limit of the pool that follow from
  * mem_heap, GPU.gc_threshold= and GPU.pool_limit=. Called when one of them

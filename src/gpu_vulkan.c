@@ -526,10 +526,10 @@ void dispatch_pipeline(
 
 /* Free what the GC could not: buffers whose owners died while a batch still
  * referenced them. Only called once no work is pending. They go to the pool,
- * like any freed buffer. */
-static void bury_graveyard(mrb_state *mrb) {
+ * like any freed buffer, unless `reuse` is 0. */
+static void bury_graveyard(mrb_state *mrb, int reuse) {
   for (size_t i = 0; i < g_ctx.graveyard_len; i++) {
-    gpu_buffer_free_now(mrb, g_ctx.graveyard[i]);
+    gpu_buffer_free_now(mrb, g_ctx.graveyard[i], reuse);
   }
   g_ctx.graveyard_len = 0;
   g_ctx.graveyard_bytes = 0;
@@ -539,6 +539,7 @@ void gpu_flush(mrb_state *mrb, GpuFlushReason why) {
   if (!g_ctx.initialized) return;
   VkResult r = VK_SUCCESS;
   const char *step = NULL;
+  int gpu_done = 1;   /* the GPU is known to be done with the batch's buffers */
 
   if (g_ctx.batch_recording) {
     /* The wait GPU.profile shows: from the end of recording until the fence. */
@@ -559,7 +560,16 @@ void gpu_flush(mrb_state *mrb, GpuFlushReason why) {
        * reads whatever is in the buffer as a valid result. */
       step = "vkWaitForFences";
       r = vkWaitForFences(g_ctx.device, 1, &g_ctx.batch_fence, VK_TRUE, UINT64_MAX);
-      if (r == VK_SUCCESS) vkResetFences(g_ctx.device, 1, &g_ctx.batch_fence);
+      if (r == VK_SUCCESS) {
+        vkResetFences(g_ctx.device, 1, &g_ctx.batch_fence);
+      } else {
+        /* The batch was submitted and the wait failed (the host or the
+         * device out of memory, or the device lost), so the GPU may still
+         * be at work on it. Wait for the queue instead. If that fails too,
+         * the buffers of the batch must not be handed out again. */
+        gpu_done = vkQueueWaitIdle(g_ctx.queue) == VK_SUCCESS;
+        if (gpu_done) vkResetFences(g_ctx.device, 1, &g_ctx.batch_fence);
+      }
     }
     if (gpu_profiling) gpu_profile_batch_done(why, wait_start, gpu_profile_now(), r == VK_SUCCESS);
     /* Whatever happened, this command buffer is spent; the next batch_begin
@@ -580,7 +590,7 @@ void gpu_flush(mrb_state *mrb, GpuFlushReason why) {
     g_ctx.batch_uniform = 0;
   }
   g_ctx.epoch++;
-  bury_graveyard(mrb);
+  bury_graveyard(mrb, gpu_done);
   gpu_pipelines_sweep(mrb);
 
   if (step && r != VK_SUCCESS) gpu_fail(mrb, r, step, "running the batch");
@@ -1109,7 +1119,7 @@ void gpu_shutdown(mrb_state *mrb) {
    * now, so it is dropped rather than run. Nothing is in flight: every submit
    * is waited on before gpu_flush returns. */
   g_ctx.batch_recording = 0;
-  bury_graveyard(mrb);
+  bury_graveyard(mrb, 1);
   gpu_memory_pool_clear();
   gpu_pipelines_shutdown(mrb);
   gpu_profile_shutdown();

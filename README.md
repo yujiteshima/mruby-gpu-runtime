@@ -184,16 +184,18 @@ The runtime starts a full GC in two places, both when a buffer is created:
 
 ### The buffer pool
 
-Creating a device buffer and freeing one are calls into the kernel. A program that makes a new array for every result pays for both each time, and a GC that frees some hundreds of buffers at once holds the program up while it does. So a freed buffer is not given back to the device: it waits in a pool, with its memory, and the next buffer of the same size and usage takes it.
+Creating a device buffer and freeing one are calls into the kernel. A program that makes a new array for every result pays for both each time, and a GC that frees some hundreds of buffers at once holds the program up while it does. So a freed buffer is not given back to the device while the pool has room for it: it waits there, with its memory, and the next buffer of the same size and usage takes it.
 
 - **What matches.** The size in bytes, rounded up to whole 32-bit words, and the usage (storage, uniform or both). The dtype and the shape do not matter. A loop that computes the same expression in every round finds every buffer it needs in the pool, once the GC has run for the first time.
 - **The contents** of a buffer from the pool are what its last owner left. The contents of a new buffer were never defined; a gem must write a buffer before it reads it.
 - **The GC runs when it did before.** `:bytes` counts the buffers in use, and a buffer from the pool makes it grow like a new one. The pool only changes where the freed buffers go.
-- **The limit** of the pool is the GC threshold in force (the default threshold when the early GC is off), because that is what one GC can free; `GPU.pool_limit=` sets another. The GC's finalizers put every freed buffer in the pool, also beyond the limit, and never call the device. Each creation of a buffer then gives at most two buffers back to the device, the oldest first, until the pool is within its limit. So the calls into the kernel are spread over the creations that follow.
-- **Sizes that are no longer used.** A buffer that has waited through two GCs of the runtime without being taken is given back the same way.
-- **When memory runs out,** the pool is emptied first and the allocation is tried again, with no GC. If it fails with an empty pool, the GC runs as described above; the buffers it frees go to the pool, and the next attempt takes one of them, or empties the pool and tries a last time.
+- **The pool is bounded twice.** Its buffers hold at most `GPU.memory[:pool_limit]` bytes, and there are at most 4096 of them. Against the limit a buffer counts its memory, and at least 4096 bytes, because the device gives a buffer whole pages. The default limit is the GC threshold in force (the default threshold when the early GC is off), so the pool has room for what the buffers may grow by between two GCs; `GPU.pool_limit=` sets another.
+- **A freed buffer that does not fit** in the pool is given back to the device at once, in the GC's finalizer, as every buffer was before the pool. So is every buffer when the pool is off, and a buffer that is larger than the limit. A GC that frees more than the pool has room for therefore still calls the device once for each buffer beyond it.
+- **Sizes that are no longer used.** A buffer that has waited through two GCs of the runtime, or through 8192 creations of buffers, without being taken is given back: at most two such buffers at each creation, the oldest first, so that these calls are spread out. Until then, old buffers of sizes that are no longer asked for can keep newer ones out of a full pool.
+- **When memory runs out,** the pool is emptied first and the allocation is tried again, with no GC. If it fails with an empty pool, the GC runs as described above; the buffers it frees go to the pool, and the next attempt takes one of them, or empties the pool and tries again. If freed buffers still wait for their batch then, the batch is run for them before `GPU::OutOfMemoryError` is raised. (Before, a creation that had started an early GC and then found no memory raised without running the batch.)
 - **`GPU.memory_limit`** counts the buffers in use and those in the pool together, like the device. Setting it empties the pool.
-- A buffer that a recorded dispatch still uses goes to the pool after its batch has run.
+- A buffer that a recorded dispatch still uses goes to the pool after its batch has run. If the wait for the batch fails, the runtime waits for the queue instead, and if that fails too, the buffers of the batch are given back to the device and not to the pool.
+- A buffer that was freed while it was mapped (a function raised between map and unmap) is unmapped in the finalizer.
 - `GPU.pool_limit = 0` turns the pool off: every buffer is then created by the device and given back to it, as before the pool.
 
 What it does for a frame of [Example 1](https://github.com/yujiteshima/mruby-gpu-examples) on a Raspberry Pi 5 (V3D, mruby 4.0.0), which makes 12 buffers, 4.3 MB together:
@@ -230,17 +232,17 @@ GPU.memory
 | `:gc_runs` | GCs that the runtime has started. One that could not run, because the GC was disabled, is not counted. |
 | `:gc_retries` | Of those, the ones after an allocation failed. |
 | `:limit` | `GPU.memory_limit`, or `nil`. |
-| `:pool_bytes` | Device memory of the freed buffers that wait in the pool. |
-| `:pool_buffers` | How many buffers that is. |
-| `:pool_limit` | The most the pool keeps; 0 when the pool is off. |
+| `:pool_bytes` | Device memory of the freed buffers that wait in the pool, counted like `:bytes`. |
+| `:pool_buffers` | How many buffers that is; at most 4096. |
+| `:pool_limit` | The most the pool keeps, with each buffer counted as at least 4096 bytes; 0 when the pool is off. |
 | `:pool_hits` | Buffers that were taken from the pool. |
-| `:pool_misses` | Buffers that the device had to create. |
+| `:pool_misses` | Buffers that the device created. Each buffer is one or the other; a creation that fails is neither. |
 
 | | |
 |---|---|
 | `GPU.gc_threshold = bytes` | Sets the threshold. `0` turns the early GC off, so the GC starts only when an allocation fails. `nil` is the default again. |
 | `GPU.memory_limit = bytes` | The most memory the buffers may hold, those in the pool included. A buffer beyond it is refused as if the device had no memory left: the pool is emptied, then the GC runs, the allocation is tried again, and `GPU::OutOfMemoryError` is raised if the buffer still does not fit. `nil`, the default, is no limit. Setting it empties the pool. |
-| `GPU.pool_limit = bytes` | The most memory that freed buffers may hold in the pool. `0` turns the pool off. `nil` is the default again: the threshold. |
+| `GPU.pool_limit = bytes` | The most memory that freed buffers may hold in the pool. `0` turns the pool off. `nil` is the default again: the threshold. A pool that holds more than the new limit gives its oldest buffers back at once. |
 
 `GPU.memory` starts the device, like `GPU.info`. The three setters do not. `GPU.memory_limit` is how the tests reach the out-of-memory path on machines with plenty of memory, and it lets a program run on a large machine within the memory of a small one.
 

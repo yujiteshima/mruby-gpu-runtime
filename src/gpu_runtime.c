@@ -187,7 +187,7 @@ static mrb_value bytes_value(mrb_state *mrb, VkDeviceSize n) {
  *   pool_buffers  how many buffers that is
  *   pool_limit    the most the pool keeps; 0 when there is no pool
  *   pool_hits     buffers that were taken from the pool
- *   pool_misses   buffers that the device had to create
+ *   pool_misses   buffers that the device created
  *
  * Starts the device, like GPU.info. */
 static mrb_value gpu_s_memory(mrb_state *mrb, mrb_value self) {
@@ -281,9 +281,9 @@ static mrb_value gpu_s_set_memory_limit(mrb_state *mrb, mrb_value self) {
  * pool for a new buffer of their size. 0 turns the pool off: every buffer
  * is then created by the device and given back to it when it is freed. nil
  * is the default again, which is GPU.memory[:gc_threshold], or the default
- * of that when the early GC is off. A pool that holds more than a new limit
- * gives the rest back a few buffers at a time, and at once when the limit
- * is 0. Does not start the device. */
+ * of that when the early GC is off. Against the limit a buffer counts its
+ * memory, and at least 4096 bytes. A pool that holds more than a new limit
+ * gives the oldest buffers back at once. Does not start the device. */
 static mrb_value gpu_s_set_pool_limit(mrb_state *mrb, mrb_value self) {
   VkDeviceSize bytes;
   g_ctx.pool_limit_set = bytes_arg(mrb, "GPU.pool_limit=", &bytes);
