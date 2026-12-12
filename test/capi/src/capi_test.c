@@ -257,6 +257,14 @@ static mrb_value buf_read(mrb_state *mrb, mrb_value self) {
   return ary;
 }
 
+/* buf.map_and_raise -> raises RuntimeError with the buffer still mapped, as
+ * a gem's function would that raised between map and unmap. */
+static mrb_value buf_map_and_raise(mrb_state *mrb, mrb_value self) {
+  gpu_rt_buffer_map(mrb, gpu_rt_buffer_get(mrb, self));
+  mrb_raise(mrb, E_RUNTIME_ERROR, "raised between map and unmap");
+  return self;
+}
+
 static mrb_value buf_sync(mrb_state *mrb, mrb_value self) {
   gpu_rt_buffer_sync(mrb, gpu_rt_buffer_get(mrb, self));
   return self;
@@ -764,6 +772,7 @@ void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, buf, "write", buf_write, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, buf, "read", buf_read, MRB_ARGS_NONE());
   mrb_define_method(mrb, buf, "sync", buf_sync, MRB_ARGS_NONE());
+  mrb_define_method(mrb, buf, "map_and_raise", buf_map_and_raise, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, buf, "typed", buf_s_typed, MRB_ARGS_ARG(2, 2));
   mrb_define_method(mrb, buf, "dtype", buf_dtype, MRB_ARGS_NONE());
   mrb_define_method(mrb, buf, "ndim", buf_ndim, MRB_ARGS_NONE());

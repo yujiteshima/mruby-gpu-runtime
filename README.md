@@ -11,7 +11,7 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 - The C API is `include/gpu_runtime.h`: opaque handles for the context, buffers and pipelines, and functions that start with `gpu_rt_`. It is at API version 0.1 and may still change; see [Writing a gem on the C API](#writing-a-gem-on-the-c-api).
 - A pipeline's layout is described by value: the number of storage buffers, the number of uniform buffers and the size of the push constants, up to what the device allows (`gpu_rt_context_limits`).
 - Pipelines are cached. The same SPIR-V with the same layout is compiled once, however many times it is asked for.
-- Each buffer has a `VkDeviceMemory` of its own; there is no memory pool yet.
+- Each buffer has a `VkDeviceMemory` of its own. A freed buffer waits in a pool, and the next buffer of its size takes it, so a loop that makes the same temporaries in every round stops asking the device for memory; see [The buffer pool](#the-buffer-pool).
 - The runtime starts mruby's GC when the buffers have grown by a threshold, and when the device has no memory for a buffer, so a loop that makes temporary arrays needs no `GC.start`; see [Memory and the GC](#memory-and-the-gc).
 - The device can be chosen, and `GPU.info[:features]` says what it can do; see [Devices and features](#devices-and-features).
 - `GPU.profile { ... }` shows where the time of a block goes, as a table and as a trace for Perfetto; see [Profiling](#profiling).
@@ -182,31 +182,52 @@ The runtime starts a full GC in two places, both when a buffer is created:
 - **`GC.disable`** also stops the GCs that the runtime starts, and so does a block of `ObjectSpace.each_object` while it runs. No GC is counted then. A failed allocation still runs the batch if freed buffers wait for it, is tried once more, and then raises.
 - **The cost** is one full GC for each threshold's worth of new buffers, or one for every four buffers when they are large. In the loop above that is one GC in about 8 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
 
+### The buffer pool
+
+Creating a device buffer and freeing one are calls into the kernel. A program that makes a new array for every result pays for both each time, and a GC that frees some hundreds of buffers at once holds the program up while it does. So a freed buffer is not given back to the device: it waits in a pool, with its memory, and the next buffer of the same size and usage takes it.
+
+- **What matches.** The size in bytes, rounded up to whole 32-bit words, and the usage (storage, uniform or both). The dtype and the shape do not matter. A loop that computes the same expression in every round finds every buffer it needs in the pool, once the GC has run for the first time.
+- **The contents** of a buffer from the pool are what its last owner left. The contents of a new buffer were never defined; a gem must write a buffer before it reads it.
+- **The GC runs when it did before.** `:bytes` counts the buffers in use, and a buffer from the pool makes it grow like a new one. The pool only changes where the freed buffers go.
+- **The limit** of the pool is the GC threshold in force (the default threshold when the early GC is off), because that is what one GC can free; `GPU.pool_limit=` sets another. The GC's finalizers put every freed buffer in the pool, also beyond the limit, and never call the device. Each creation of a buffer then gives at most two buffers back to the device, the oldest first, until the pool is within its limit. So the calls into the kernel are spread over the creations that follow.
+- **Sizes that are no longer used.** A buffer that has waited through two GCs of the runtime without being taken is given back the same way.
+- **When memory runs out,** the pool is emptied first and the allocation is tried again, with no GC. If it fails with an empty pool, the GC runs as described above; the buffers it frees go to the pool, and the next attempt takes one of them, or empties the pool and tries a last time.
+- **`GPU.memory_limit`** counts the buffers in use and those in the pool together, like the device. Setting it empties the pool.
+- A buffer that a recorded dispatch still uses goes to the pool after its batch has run.
+- `GPU.pool_limit = 0` turns the pool off: every buffer is then created by the device and given back to it, as before the pool.
+
 `GPU.memory` reports what the buffers hold and what the runtime did:
 
 ```ruby
 GPU.memory
 # => {bytes: 130029568, buffers: 31, peak_bytes: 138420224, heap_bytes: 1035454464,
-#     gc_threshold: 129431808, gc_runs: 260, gc_retries: 0, limit: nil}
+#     gc_threshold: 129431808, gc_runs: 260, gc_retries: 0, limit: nil,
+#     pool_bytes: 8388608, pool_buffers: 2, pool_limit: 129431808, pool_hits: 7968, pool_misses: 36}
 ```
 
 | Key | |
 |---|---|
-| `:bytes` | Device memory the buffers hold now: the sizes the runtime asked the device for, which can be less than what the device uses (4 bytes for an array of one float on MoltenVK, where the device uses a page). It includes buffers that the GC has collected and that wait for their batch. |
+| `:bytes` | Device memory the buffers in use hold now: the sizes the runtime asked the device for, which can be less than what the device uses (4 bytes for an array of one float on MoltenVK, where the device uses a page). It includes buffers that the GC has collected and that wait for their batch. It does not include the pool: the device has given the runtime `:bytes` + `:pool_bytes`. |
 | `:buffers` | How many buffers that is. |
-| `:peak_bytes` | The most `:bytes` has been. |
+| `:peak_bytes` | The most `:bytes` + `:pool_bytes` has been. |
 | `:heap_bytes` | The heap, or its budget, that the default threshold comes from. |
 | `:gc_threshold` | The threshold in bytes; 0 when the early GC is off. |
 | `:gc_runs` | GCs that the runtime has started. One that could not run, because the GC was disabled, is not counted. |
 | `:gc_retries` | Of those, the ones after an allocation failed. |
 | `:limit` | `GPU.memory_limit`, or `nil`. |
+| `:pool_bytes` | Device memory of the freed buffers that wait in the pool. |
+| `:pool_buffers` | How many buffers that is. |
+| `:pool_limit` | The most the pool keeps; 0 when the pool is off. |
+| `:pool_hits` | Buffers that were taken from the pool. |
+| `:pool_misses` | Buffers that the device had to create. |
 
 | | |
 |---|---|
 | `GPU.gc_threshold = bytes` | Sets the threshold. `0` turns the early GC off, so the GC starts only when an allocation fails. `nil` is the default again. |
-| `GPU.memory_limit = bytes` | The most memory the buffers may hold. A buffer beyond it is refused as if the device had no memory left: the GC runs, the allocation is tried again, and `GPU::OutOfMemoryError` is raised if the buffer still does not fit. `nil`, the default, is no limit. |
+| `GPU.memory_limit = bytes` | The most memory the buffers may hold, those in the pool included. A buffer beyond it is refused as if the device had no memory left: the pool is emptied, then the GC runs, the allocation is tried again, and `GPU::OutOfMemoryError` is raised if the buffer still does not fit. `nil`, the default, is no limit. Setting it empties the pool. |
+| `GPU.pool_limit = bytes` | The most memory that freed buffers may hold in the pool. `0` turns the pool off. `nil` is the default again: the threshold. |
 
-`GPU.memory` starts the device, like `GPU.info`. The two setters do not. `GPU.memory_limit` is how the tests reach the out-of-memory path on machines with plenty of memory, and it lets a program run on a large machine within the memory of a small one.
+`GPU.memory` starts the device, like `GPU.info`. The three setters do not. `GPU.memory_limit` is how the tests reach the out-of-memory path on machines with plenty of memory, and it lets a program run on a large machine within the memory of a small one.
 
 ## Depending on it
 

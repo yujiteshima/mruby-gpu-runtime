@@ -6,16 +6,18 @@
  * unified, so a mapped pointer is a cheap view of the same bytes the shader
  * reads/writes.
  *
- * Each buffer gets a VkDeviceMemory of its own. There is no pool, and VMA is
- * not bundled; the allocation stays inside this file and behind the opaque
- * gpu_rt_buffer handle, so it can change without changing the gems that
- * create buffers.
+ * Each buffer gets a VkDeviceMemory of its own, and VMA is not bundled. A
+ * buffer that is freed waits in a pool (gpu_pool.c) for the next buffer of
+ * its size; see "The pool" below. The allocation stays inside these two
+ * files and behind the opaque gpu_rt_buffer handle, so it can change without
+ * changing the gems that create buffers.
  *
  * Every buffer ends up owned by a Ruby object and freed by the GC finalizer.
  * Callers wrap as soon as gpu_rt_buffer_create returns, before anything that
  * can raise, so a Vulkan failure unwinds without stranding GPU memory.
  * destroy_buffer is the finalizer itself, and gpu_rt_buffer_release for a
- * buffer that was never wrapped.
+ * buffer that was never wrapped. "Freed" below means that the struct is
+ * gone and the device buffer is in the pool, or back with the device.
  *
  * With deferred submission a buffer can be referenced by a command buffer that
  * has not run yet. Two rules keep that safe:
@@ -89,7 +91,57 @@ const struct mrb_data_type gpu_buffer_type = {"GPU::NArray", gpu_buffer_free};
  * during one: no half-built buffer exists when the finalizers run. This is
  * no new kind of event for callers either: mrb_malloc already runs a full
  * GC when the host is out of memory, and gpu_rt_buffer_wrap allocates an
- * object, which can run GC steps. */
+ * object, which can run GC steps.
+ *
+ * ---- The pool ----
+ *
+ * Creating a device buffer and freeing one are calls into the kernel: about
+ * 0.1 ms each on a Raspberry Pi 5. A program that makes a new buffer for
+ * every result pays that for each of them, and a GC that frees some hundreds
+ * of buffers at once holds the program up for tens of milliseconds. So a
+ * freed buffer is not given back to the device. It goes to the pool
+ * (gpu_pool.c), with its memory bound, and the next buffer of the same
+ * rounded size and usage takes it: no call into the kernel on either side.
+ * A buffer taken from the pool has the bytes its last owner left; the
+ * contents of a new buffer were undefined before, too.
+ *
+ * How this fits the two rules above:
+ *
+ *   - mem_bytes counts the buffers in use, and the pool counts what waits in
+ *     it (pool.bytes). The device has given the runtime the sum of the two.
+ *     Taking a buffer from the pool makes mem_bytes grow like creating one,
+ *     so the early GC starts exactly when it did without the pool. Counting
+ *     the pool in mem_bytes would not do: buffers would move between garbage
+ *     and the pool without mem_bytes ever growing, and no GC would start.
+ *
+ *   - The pool has a limit (pool.limit): the step of the early GC, which is
+ *     what one GC can free. gpu_pool_put never frees anything, because a
+ *     finalizer calls it. What the pool holds beyond its limit is given back
+ *     by gpu_pool_trim, the oldest first, at most GPU_POOL_TRIM_PER_CREATE
+ *     buffers at each creation, so that the calls into the kernel are spread
+ *     over the creations that follow and never come hundreds at a time.
+ *     Buffers enter the pool at most as fast as buffers are created, so two
+ *     at a creation keep up.
+ *
+ *   - The same trim gives back buffers that have waited through
+ *     GPU_POOL_ROUNDS GCs of the runtime without being taken: sizes that the
+ *     program has stopped asking for.
+ *
+ *   - When an allocation fails for lack of memory, the pool is emptied
+ *     first and the allocation tried again; that needs no GC. Only when it
+ *     fails with an empty pool does the GC run, as before. The buffers that
+ *     GC frees go to the pool, so the attempt after it takes one of them,
+ *     or fails, empties the pool and tries a last time.
+ *
+ *   - GPU.memory_limit stands in for the device, so it counts both:
+ *     mem_bytes + pool.bytes may not pass it. Setting it empties the pool.
+ *
+ * A buffer that a recorded dispatch still uses never enters the pool: it
+ * waits in the graveyard, and goes to the pool after the batch has run. */
+
+/* Buffers that one creation may give back to the device from a pool that is
+ * over its limit, or that have grown old in it. */
+#define GPU_POOL_TRIM_PER_CREATE 2
 
 #define GPU_MIB ((VkDeviceSize)1 << 20)
 
@@ -100,14 +152,25 @@ const struct mrb_data_type gpu_buffer_type = {"GPU::NArray", gpu_buffer_free};
 #define GPU_GC_STEP_MIN GPU_MIB
 
 void gpu_memory_configure(void) {
-  if (g_ctx.gc_threshold_set) {
-    g_ctx.mem_gc_step = g_ctx.gc_threshold;
-    return;
-  }
   VkDeviceSize step = g_ctx.mem_heap / GPU_GC_HEAP_SHARE;
   if (step > GPU_GC_STEP_MAX) step = GPU_GC_STEP_MAX;
   if (step < GPU_GC_STEP_MIN) step = GPU_GC_STEP_MIN;
-  g_ctx.mem_gc_step = step;
+  g_ctx.mem_gc_step = g_ctx.gc_threshold_set ? g_ctx.gc_threshold : step;
+
+  /* The pool holds what one early GC can free: the step in force, or the
+   * default one when the early GC is off. A smaller limit is reached by
+   * gpu_pool_trim, a few buffers at a time; a pool that is turned off is
+   * emptied now. */
+  if (g_ctx.pool_limit_set) {
+    g_ctx.pool.limit = g_ctx.pool_limit;
+  } else {
+    g_ctx.pool.limit = g_ctx.mem_gc_step ? g_ctx.mem_gc_step : step;
+  }
+  if (g_ctx.pool.limit == 0) gpu_pool_clear(&g_ctx.pool);
+}
+
+void gpu_memory_pool_clear(void) {
+  gpu_pool_clear(&g_ctx.pool);
 }
 
 /* The step that counts when a buffer of `bytes` is created: mem_gc_step, or
@@ -137,6 +200,7 @@ static void memory_collect(mrb_state *mrb, int retry, VkDeviceSize step) {
   if (!mrb->gc.disabled && !mrb->gc.iterating) {
     g_ctx.gc_runs++;
     if (retry) g_ctx.gc_retries++;
+    gpu_pool_next_round(&g_ctx.pool);
     mrb_full_gc(mrb);
   }
   if (g_ctx.graveyard_len > 0 && (retry || g_ctx.graveyard_bytes >= step)) {
@@ -199,9 +263,11 @@ static VkResult buffer_allocate(GpuBuffer *buf, VkBufferUsageFlags vk_usage, con
   }
 
   /* GPU.memory_limit: beyond it the runtime behaves as a device that has no
-   * memory left, without asking the device. */
+   * memory left, without asking the device. What waits in the pool is
+   * memory of the device too. */
+  const VkDeviceSize held = g_ctx.mem_bytes + g_ctx.pool.bytes;
   if (g_ctx.mem_limit != 0 &&
-      (g_ctx.mem_bytes > g_ctx.mem_limit || req.size > g_ctx.mem_limit - g_ctx.mem_bytes)) {
+      (held > g_ctx.mem_limit || req.size > g_ctx.mem_limit - held)) {
     vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
     *call = over_limit;
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -230,7 +296,7 @@ static VkResult buffer_allocate(GpuBuffer *buf, VkBufferUsageFlags vk_usage, con
   buf->allocated = req.size;
   g_ctx.mem_bytes += req.size;
   g_ctx.mem_buffers++;
-  if (g_ctx.mem_bytes > g_ctx.mem_peak) g_ctx.mem_peak = g_ctx.mem_bytes;
+  if (held + req.size > g_ctx.mem_peak) g_ctx.mem_peak = held + req.size;
   return VK_SUCCESS;
 }
 
@@ -271,6 +337,8 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
     buf->memory = VK_NULL_HANDLE;
     buf->bytes = bytes;
     buf->allocated = 0;
+    buf->vk_usage = vk_usage;
+    buf->mapped = 0;
     buf->epoch = 0;   /* never bound; no batch can be waiting on it */
     buf->profile_mapped = 0;
     buf->dtype = GPU_RT_DTYPE_FLOAT32;
@@ -279,17 +347,41 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
     buf->shape[0] = (uint32_t)buf->count;
     for (int i = 1; i < GPU_RT_MAX_DIMS; i++) buf->shape[i] = 0;
 
+    /* A buffer of this size that waits in the pool, or else a new one. */
+    gpu_pool_item item;
+    if (gpu_pool_take(&g_ctx.pool, bytes, vk_usage, &item)) {
+      buf->buffer = item.buffer;
+      buf->memory = item.memory;
+      buf->allocated = item.allocated;
+      g_ctx.mem_bytes += item.allocated;
+      g_ctx.mem_buffers++;
+      gpu_pool_trim(&g_ctx.pool, GPU_POOL_TRIM_PER_CREATE);
+      return buf;
+    }
     const char *call;
     VkResult r = buffer_allocate(buf, vk_usage, &call);
-    if (r == VK_SUCCESS) return buf;
+    if (r == VK_SUCCESS) {
+      gpu_pool_trim(&g_ctx.pool, GPU_POOL_TRIM_PER_CREATE);
+      return buf;
+    }
     mrb_free(mrb, buf);
 
-    /* Out of memory: free what nothing reaches, and try once more. A GC that
-     * ran just above has already done that. */
-    if (!collected && call && gpu_result_kind(r) == GPU_RT_ERROR_OUT_OF_MEMORY) {
-      memory_collect(mrb, 1, 0);
-      collected = 1;
-      continue;
+    if (call && gpu_result_kind(r) == GPU_RT_ERROR_OUT_OF_MEMORY) {
+      /* Out of memory. First give the device what waits in the pool, which
+       * costs no GC, and try again. */
+      if (g_ctx.pool.count > 0) {
+        gpu_pool_clear(&g_ctx.pool);
+        continue;
+      }
+      /* Then free what nothing reaches, and try once more. A GC that ran
+       * just above has already done that. The buffers it frees go to the
+       * pool, so the next attempt takes one of them, or comes back here
+       * and empties the pool. */
+      if (!collected) {
+        memory_collect(mrb, 1, 0);
+        collected = 1;
+        continue;
+      }
     }
 
     char op[64];   /* the operation, for the message */
@@ -310,10 +402,16 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
   }
 }
 
-/* ---- Free a buffer's GPU resources + the struct itself ---- */
+/* ---- Free the struct; the device buffer goes to the pool, or to the device ---- */
 void gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf) {
-  vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
-  vkFreeMemory(g_ctx.device, buf->memory, NULL);
+  /* Left mapped by a caller that raised before it could unmap. Freeing the
+   * memory used to unmap it; the next owner must be able to map it. */
+  if (buf->mapped) vkUnmapMemory(g_ctx.device, buf->memory);
+  const gpu_pool_item item = {
+    .buffer = buf->buffer, .memory = buf->memory,
+    .bytes = buf->bytes, .allocated = buf->allocated, .usage = buf->vk_usage
+  };
+  if (!gpu_pool_put(&g_ctx.pool, &item)) gpu_pool_item_destroy(g_ctx.device, &item);
   g_ctx.mem_bytes -= buf->allocated;
   g_ctx.mem_buffers--;
   /* Whatever freed it, the runtime's GC or mruby's own: the early GC counts
@@ -379,11 +477,13 @@ void *map_buffer(mrb_state *mrb, GpuBuffer *buf) {
     GPU_RAISE(mrb, GPU_RT_ERROR_GENERIC, "mapping a buffer: vkMapMemory returned no pointer");
   }
   buf->profile_mapped = start;
+  buf->mapped = 1;
   return mapped;
 }
 
 void unmap_buffer(GpuBuffer *buf) {
   vkUnmapMemory(g_ctx.device, buf->memory);
+  buf->mapped = 0;
   if (buf->profile_mapped) {
     /* A profile that ended while the buffer was mapped no longer records. */
     if (gpu_profiling) gpu_profile_transfer(buf->size, buf->profile_mapped, gpu_profile_now());

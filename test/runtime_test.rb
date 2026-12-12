@@ -458,11 +458,12 @@ if Object.const_defined?(:File)
   File.delete(path) rescue nil
 end
 
-# ---- buffer memory: GPU.memory, GPU.gc_threshold=, GPU.memory_limit= ----
+# ---- buffer memory: GPU.memory, GPU.gc_threshold=, GPU.memory_limit=, GPU.pool_limit= ----
 mem = GPU.memory
 puts "memory: #{mem.inspect}"
-assert_true("GPU.memory has its eight keys",
-            mem.keys.sort == [:buffers, :bytes, :gc_retries, :gc_runs, :gc_threshold, :heap_bytes, :limit, :peak_bytes],
+assert_true("GPU.memory has its thirteen keys",
+            mem.keys.sort == [:buffers, :bytes, :gc_retries, :gc_runs, :gc_threshold, :heap_bytes, :limit, :peak_bytes,
+                              :pool_buffers, :pool_bytes, :pool_hits, :pool_limit, :pool_misses],
             mem.keys.inspect)
 assert_true("the heap has a size", mem[:heap_bytes].is_a?(Integer) && mem[:heap_bytes] > 0, mem.inspect)
 mib = 1 << 20
@@ -471,8 +472,10 @@ assert_true("the default gc_threshold is an eighth of the heap, at most 256 MiB"
             mem[:gc_threshold] == default_step, "#{mem[:gc_threshold]} vs #{default_step}")
 assert_true("there is no memory limit by default", mem[:limit].nil?, mem.inspect)
 assert_true("the counts are Integers that are not negative",
-            [:bytes, :buffers, :peak_bytes, :gc_runs, :gc_retries].all? { |k| mem[k].is_a?(Integer) && mem[k] >= 0 },
+            [:bytes, :buffers, :peak_bytes, :gc_runs, :gc_retries,
+             :pool_bytes, :pool_buffers, :pool_hits, :pool_misses].all? { |k| mem[k].is_a?(Integer) && mem[k] >= 0 },
             mem.inspect)
+assert_true("the default pool_limit is the gc_threshold", mem[:pool_limit] == default_step, mem.inspect)
 GPU.gc_threshold = 12345
 assert_true("GPU.gc_threshold= sets the step", GPU.memory[:gc_threshold] == 12345)
 GPU.gc_threshold = 0
@@ -488,8 +491,23 @@ assert_raise_with("a gc_threshold that is not an Integer is a TypeError", TypeEr
 assert_raise_with("a negative memory_limit is an ArgumentError", ArgumentError, "GPU.memory_limit=", "negative") { GPU.memory_limit = -1 }
 assert_raise_with("a memory_limit of 0 is an ArgumentError", ArgumentError, "GPU.memory_limit=", "above 0") { GPU.memory_limit = 0 }
 assert_raise_with("a memory_limit that is not an Integer is a TypeError", TypeError, "GPU.memory_limit=", "Float") { GPU.memory_limit = 1.5 }
+GPU.gc_threshold = 54321
+assert_true("the pool_limit follows GPU.gc_threshold=", GPU.memory[:pool_limit] == 54321)
+GPU.gc_threshold = 0
+assert_true("and is the default threshold when the early GC is off", GPU.memory[:pool_limit] == default_step)
+GPU.pool_limit = 12345
+assert_true("GPU.pool_limit= sets the limit", GPU.memory[:pool_limit] == 12345)
+GPU.gc_threshold = nil
+assert_true("which GPU.gc_threshold= then leaves alone", GPU.memory[:pool_limit] == 12345)
+GPU.pool_limit = 0
+assert_true("0 turns the pool off", GPU.memory[:pool_limit] == 0)
+GPU.pool_limit = nil
+assert_true("nil is the default again", GPU.memory[:pool_limit] == default_step)
+assert_raise_with("a negative pool_limit is an ArgumentError", ArgumentError, "GPU.pool_limit=", "negative") { GPU.pool_limit = -1 }
+assert_raise_with("a pool_limit that is not an Integer is a TypeError", TypeError, "GPU.pool_limit=", "Symbol") { GPU.pool_limit = :off }
 assert_true("a refused value changes nothing",
-            GPU.memory[:gc_threshold] == default_step && GPU.memory[:limit].nil?, GPU.memory.inspect)
+            GPU.memory[:gc_threshold] == default_step && GPU.memory[:limit].nil? &&
+            GPU.memory[:pool_limit] == default_step, GPU.memory.inspect)
 
 # ---- the C API, through test/capi ----
 if Object.const_defined?(:GPURuntimeTest)
@@ -1123,16 +1141,22 @@ if Object.const_defined?(:GPURuntimeTest)
   base = settle.call
   GPU.memory_limit = base + 8 * per
   m0 = GPU.memory
+  assert_true("setting the limit empties the pool", m0[:pool_buffers] == 0 && m0[:pool_bytes] == 0, m0.inspect)
   most = 0
   50.times do
     B.floats(n)
-    most = GPU.memory[:bytes] if GPU.memory[:bytes] > most
+    m = GPU.memory
+    most = m[:bytes] + m[:pool_bytes] if m[:bytes] + m[:pool_bytes] > most
   end
   m1 = GPU.memory
   assert_true("50 buffers that nothing keeps fit in a limit of 8: the runtime runs the GC and tries again",
               !lazy || m1[:gc_retries] > m0[:gc_retries], "#{m0.inspect} -> #{m1.inspect}")
   assert_true("each of those GCs is counted once", m1[:gc_runs] - m0[:gc_runs] == m1[:gc_retries] - m0[:gc_retries])
-  assert_true("and the buffers never held more than the limit", most <= base + 8 * per, "#{most} > #{base + 8 * per}")
+  assert_true("and the buffers never held more than the limit, with those in the pool",
+              most <= base + 8 * per, "#{most} > #{base + 8 * per}")
+  assert_true("the buffers that those GCs freed were used again, so the device created 8 of the 50",
+              m1[:pool_hits] > m0[:pool_hits] &&
+              (!lazy || m1[:pool_hits] - m0[:pool_hits] == 42), "#{m1[:pool_hits] - m0[:pool_hits]} from the pool")
 
   # Buffers in use are not freed, and their contents stay.
   kept = (0...4).map { |i| B.floats(8).write(seq.map { |v| v + i }) }
@@ -1273,6 +1297,155 @@ if Object.const_defined?(:GPURuntimeTest)
   r0 = GPU.memory[:gc_runs]
   40.times { B.floats(n) }
   assert_true("with gc_threshold 0 the runtime starts no GC while memory lasts", GPU.memory[:gc_runs] == r0)
+
+  # -- the pool --
+  #
+  # A freed buffer waits in the pool, and the next buffer of its size and
+  # usage takes it. The early GC is still off here, so only GC.start frees.
+  empty_pool = lambda do
+    settle.call
+    GPU.pool_limit = 0
+    GPU.pool_limit = nil
+  end
+  empty_pool.call
+  assert_true("GPU.pool_limit = 0 empties the pool", GPU.memory[:pool_buffers] == 0 && GPU.memory[:pool_bytes] == 0)
+  mark = seq.map { |v| v + 0.5 }
+  m0 = GPU.memory
+  1.times { B.floats(n).write(mark + Array.new(n - 8, 0.0)) }
+  settle.call
+  m1 = GPU.memory
+  assert_true("a freed buffer waits in the pool, and no longer counts in :bytes",
+              m1[:pool_buffers] == 1 && m1[:pool_bytes] == per && m1[:bytes] == m0[:bytes] && m1[:buffers] == m0[:buffers],
+              "#{m0.inspect} -> #{m1.inspect}")
+  other = B.floats(n / 2)
+  uniform = B.with_usage(n * 4, 2)
+  m2 = GPU.memory
+  assert_true("a buffer of another size, or of another usage, does not take it",
+              m2[:pool_buffers] == 1 && m2[:pool_hits] == m1[:pool_hits] && m2[:pool_misses] == m1[:pool_misses] + 2,
+              "#{m1.inspect} -> #{m2.inspect}")
+  again = B.floats(n)
+  m3 = GPU.memory
+  assert_true("a buffer of its size and usage takes it: a hit, and the device creates nothing",
+              m3[:pool_buffers] == 0 && m3[:pool_bytes] == 0 && m3[:pool_hits] == m2[:pool_hits] + 1 &&
+              m3[:pool_misses] == m2[:pool_misses] && m3[:bytes] == m2[:bytes] + per && m3[:buffers] == m2[:buffers] + 1 &&
+              m3[:peak_bytes] == m2[:peak_bytes], "#{m2.inspect} -> #{m3.inspect}")
+  assert_true("it is the same memory: its contents are what the last owner left",
+              again.read[0, 8] == mark, again.read[0, 8].inspect)
+  assert_true("and it works as a new buffer does", T.inc(again.write(Array.new(n, 2.0))).read[n - 1] == 3.0)
+  other = uniform = again = nil
+
+  # A buffer that a recorded dispatch uses goes to the pool after its batch.
+  empty_pool.call
+  x1 = B.floats(n).write(Array.new(n, 1.0))
+  m0 = GPU.memory
+  results = (0...12).map do
+    GC.start                                   # frees the last round's temporary, which the batch may still use
+    T.axpy(T.axpy(x1, x1, 1.0), x1, 1.0).read[n - 1]   # two new buffers, one batch
+  end
+  m1 = GPU.memory
+  assert_true("temporaries of a batch are used again by the next ones, and the results are right",
+              results == [3.0] * 12 && m1[:pool_hits] - m0[:pool_hits] >= 20,
+              "#{results.inspect}, #{m1[:pool_hits] - m0[:pool_hits]} from the pool")
+  x1 = nil
+
+  # A buffer left mapped by a function that raised can be mapped by its next owner.
+  empty_pool.call
+  1.times do
+    left = B.floats(n)
+    begin
+      left.map_and_raise
+    rescue RuntimeError
+    end
+  end
+  settle.call
+  h0 = GPU.memory[:pool_hits]
+  again = B.floats(n)
+  assert_true("a buffer that was freed while mapped is used again, and maps",
+              GPU.memory[:pool_hits] == h0 + 1 && again.write(Array.new(n, 4.0)).read[n - 1] == 4.0)
+  again = nil
+
+  # The limit: the pool takes buffers beyond it, because a finalizer must
+  # not call the device hundreds of times, and each creation that follows
+  # gives two back.
+  empty_pool.call
+  GPU.pool_limit = 4 * per
+  kept = (0...12).map { B.floats(n) }
+  kept = nil
+  settle.call
+  assert_true("12 freed buffers all wait in a pool whose limit is 4", GPU.memory[:pool_buffers] == 12, GPU.memory.inspect)
+  kept = []
+  counts = (0...6).map do
+    kept << B.floats(8)                        # another size: it takes none of them
+    GPU.memory[:pool_buffers]
+  end
+  assert_true("each creation gives two of them back to the device, until the pool is within its limit",
+              counts == [10, 8, 6, 4, 4, 4] && GPU.memory[:pool_bytes] == 4 * per, counts.inspect)
+  GPU.pool_limit = per
+  kept << B.floats(8)
+  assert_true("a lower limit is reached the same way", GPU.memory[:pool_buffers] == 2, GPU.memory.inspect)
+  GPU.pool_limit = per - 4
+  kept << B.floats(8)
+  1.times { B.floats(n) }
+  settle.call
+  assert_true("a buffer larger than the limit does not wait in the pool", GPU.memory[:pool_buffers] == 0, GPU.memory.inspect)
+  GPU.pool_limit = 0
+  h0 = GPU.memory[:pool_hits]
+  3.times { 1.times { B.floats(n) }; settle.call }
+  assert_true("with GPU.pool_limit = 0 no buffer waits and none is used again",
+              GPU.memory[:pool_buffers] == 0 && GPU.memory[:pool_hits] == h0, GPU.memory.inspect)
+  kept = nil
+  GPU.pool_limit = nil
+
+  # When memory runs out, the pool is emptied before a GC is tried.
+  base = settle.call
+  GPU.memory_limit = base + 4 * per
+  1.times { (0...3).map { B.floats(n) } }
+  settle.call
+  m0 = GPU.memory
+  big = B.floats(2 * n)                        # 3 in the pool and this one are more than the limit
+  m1 = GPU.memory
+  assert_true("a buffer that does not fit next to the pool empties it, without a GC",
+              m0[:pool_bytes] == 3 * per && m1[:pool_bytes] < per && m1[:gc_runs] == m0[:gc_runs] && big.count == 2 * n,
+              "#{m0.inspect} -> #{m1.inspect}")
+  big = nil
+  GPU.memory_limit = nil
+
+  # Buffers of a size that is no longer asked for are given back after two
+  # GCs of the runtime.
+  empty_pool.call
+  1.times { B.floats(n + 1) }
+  settle.call
+  assert_true("a buffer of an odd size waits in the pool", GPU.memory[:pool_buffers] == 1)
+  GPU.gc_threshold = 4 * per
+  r0 = GPU.memory[:gc_runs]
+  kept = (0...16).map { B.floats(n) }           # kept, so the GCs that these start free nothing
+  m1 = GPU.memory
+  assert_true("it is given back once the runtime has started two GCs and nothing took it",
+              m1[:gc_runs] >= r0 + 2 && m1[:pool_buffers] == 0, "#{m1[:gc_runs] - r0} GCs, #{m1.inspect}")
+  kept = nil
+
+  # The loop that the pool is for: with the early GC, the temporaries of
+  # each round come from the pool, and the device creates few.
+  GPU.gc_threshold = 8 * per
+  empty_pool.call
+  x1 = B.floats(n).write(Array.new(n, 1.0))
+  m0 = GPU.memory
+  most = 0
+  sums = (0...100).map do
+    y = T.axpy(T.axpy(T.axpy(x1, x1, 1.0), x1, 1.0), x1, 1.0)   # three new buffers, one batch
+    m = GPU.memory
+    most = m[:bytes] + m[:pool_bytes] if m[:bytes] + m[:pool_bytes] > most
+    y.read[n - 1]
+  end
+  m1 = GPU.memory
+  assert_true("300 temporaries in a loop: right results, and the device and the pool hold a threshold's worth",
+              sums == [4.0] * 100 && most <= m0[:bytes] + 12 * per, "#{most - m0[:bytes]} bytes")
+  assert_true("the device created few of them",
+              !lazy || (m1[:pool_misses] - m0[:pool_misses] <= 24 && m1[:pool_hits] - m0[:pool_hits] >= 276),
+              "#{m1[:pool_misses] - m0[:pool_misses]} created, #{m1[:pool_hits] - m0[:pool_hits]} from the pool")
+  assert_true("peak_bytes is at least what the buffers and the pool hold",
+              m1[:peak_bytes] >= m1[:bytes] + m1[:pool_bytes] && m1[:peak_bytes] >= most, m1.inspect)
+  x1 = nil
   GPU.gc_threshold = nil
   GC.start
 

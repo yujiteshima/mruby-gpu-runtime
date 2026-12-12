@@ -8,6 +8,7 @@
 #define GPU_INTERNAL_H
 
 #include "gpu_runtime.h"
+#include "gpu_pool.h"
 #include <mruby/data.h>
 #include <vulkan/vulkan.h>
 
@@ -44,6 +45,8 @@ typedef struct gpu_rt_buffer {
   size_t count;        /* elements: the product of the extents, size / element size */
   uint64_t profile_mapped;  /* host ns when a GPU.profile block mapped it; 0 = not */
   VkDeviceSize allocated;   /* bytes of device memory asked for: what GPU.memory counts */
+  VkBufferUsageFlags vk_usage;  /* what `buffer` was created with; with `bytes`, its key in the pool */
+  int mapped;               /* between map_buffer and unmap_buffer */
 } GpuBuffer;
 
 /* The data type of every Ruby object that owns a GpuBuffer (GPU::NArray and
@@ -148,9 +151,10 @@ typedef struct {
   uint32_t subgroup_size;        /* 0 when subgroups are not usable in compute shaders */
 
   /* ---- Buffer memory and the GC (see "Memory and the GC" in gpu_buffer.c) ---- */
-  VkDeviceSize mem_bytes;        /* device memory the buffers hold, the graveyard's included */
-  VkDeviceSize mem_peak;         /* the most mem_bytes has been */
-  uint32_t     mem_buffers;      /* buffers that hold it */
+  VkDeviceSize mem_bytes;        /* device memory the buffers in use hold, the graveyard's
+                                  * included; what waits in the pool is pool.bytes */
+  VkDeviceSize mem_peak;         /* the most mem_bytes + pool.bytes has been */
+  uint32_t     mem_buffers;      /* buffers that hold mem_bytes */
   VkDeviceSize mem_heap;         /* the heap buffers come from: its size, or its budget if smaller */
   VkDeviceSize mem_gc_step;      /* mem_bytes may grow by this much before the runtime starts a GC */
   VkDeviceSize mem_gc_base;      /* the least mem_bytes has been since the last GC the runtime started */
@@ -159,6 +163,9 @@ typedef struct {
   int          gc_threshold_set; /* GPU.gc_threshold= named a step, and it wins over the default */
   VkDeviceSize gc_threshold;     /* that step, when gc_threshold_set; 0 = never start a GC early */
   VkDeviceSize mem_limit;        /* GPU.memory_limit=; 0 = none */
+  gpu_pool     pool;             /* buffers that wait to be used again (gpu_pool.h) */
+  int          pool_limit_set;   /* GPU.pool_limit= named a limit, and it wins over the default */
+  VkDeviceSize pool_limit;       /* that limit, when pool_limit_set; 0 = no pool */
 } GpuCtx;
 
 extern GpuCtx g_ctx;
@@ -288,13 +295,18 @@ void gpu_sync_buffer(mrb_state *mrb, GpuBuffer *buf);
 GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t usage);
 void       destroy_buffer(mrb_state *mrb, GpuBuffer *buf);  /* GC finalizer + gpu_rt_buffer_release */
 
-/* Give a buffer's memory back to the device and free the struct, now. The
- * caller knows that no recorded dispatch uses it. */
+/* Free the struct now, and put the buffer's memory in the pool, or give it
+ * back to the device if the pool does not take it. The caller knows that no
+ * recorded dispatch uses the buffer. */
 void       gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf);
 
-/* The step of the early GC that follows from mem_heap and GPU.gc_threshold=.
- * Called when either changes. */
+/* The step of the early GC and the limit of the pool that follow from
+ * mem_heap, GPU.gc_threshold= and GPU.pool_limit=. Called when one of them
+ * changes. */
 void       gpu_memory_configure(void);
+
+/* Give every buffer that waits in the pool back to the device. */
+void       gpu_memory_pool_clear(void);
 mrb_value  wrap_buffer(mrb_state *mrb, struct RClass *klass, GpuBuffer *buf);
 void      *map_buffer(mrb_state *mrb, GpuBuffer *buf);
 void       unmap_buffer(GpuBuffer *buf);

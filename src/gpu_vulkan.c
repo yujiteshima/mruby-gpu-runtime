@@ -525,7 +525,8 @@ void dispatch_pipeline(
 }
 
 /* Free what the GC could not: buffers whose owners died while a batch still
- * referenced them. Only called once no work is pending. */
+ * referenced them. Only called once no work is pending. They go to the pool,
+ * like any freed buffer. */
 static void bury_graveyard(mrb_state *mrb) {
   for (size_t i = 0; i < g_ctx.graveyard_len; i++) {
     gpu_buffer_free_now(mrb, g_ctx.graveyard[i]);
@@ -1073,6 +1074,7 @@ void gpu_init(mrb_state *mrb) {
   g_ctx.mem_buffers = 0;
   g_ctx.gc_runs = g_ctx.gc_retries = 0;
   g_ctx.mem_heap = mem_heap;
+  gpu_pool_init(&g_ctx.pool, g_ctx.device);
   gpu_memory_configure();
 
   g_ctx.initialized = 1;
@@ -1091,6 +1093,7 @@ void gpu_shutdown(mrb_state *mrb) {
   /* A choice belongs to the mruby that made it, not to the next one. */
   g_ctx.choice_set = 0;
   g_ctx.gc_threshold_set = 0;
+  g_ctx.pool_limit_set = 0;
   g_ctx.mem_limit = 0;
   if (!g_ctx.initialized) {
     /* GPU.devices or GPU.device= made the instance, and nothing started the
@@ -1107,6 +1110,7 @@ void gpu_shutdown(mrb_state *mrb) {
    * is waited on before gpu_flush returns. */
   g_ctx.batch_recording = 0;
   bury_graveyard(mrb);
+  gpu_memory_pool_clear();
   gpu_pipelines_shutdown(mrb);
   gpu_profile_shutdown();
   free(g_ctx.graveyard);
