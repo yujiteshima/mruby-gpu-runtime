@@ -269,8 +269,10 @@ typedef struct gpu_rt_buffer_desc {
  * gpu_rt_buffer_size() and the next multiple of 4 are undefined, can be
  * written through the mapping, and no element lives there. */
 
-/* Create a buffer. Its contents are undefined until written. The host can
- * always map it. Raises ArgumentError for a bad description and
+/* Create a buffer. Its contents are undefined until written: the runtime
+ * may hand out the memory of a buffer that was freed, with the bytes its
+ * last owner left (README.md, "The buffer pool"). The host can always map
+ * it. Raises ArgumentError for a bad description and
  * GPU::OutOfMemoryError when the device cannot provide the memory.
  *
  * The caller owns the returned buffer until it passes it to
