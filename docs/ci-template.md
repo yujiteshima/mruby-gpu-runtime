@@ -20,10 +20,13 @@ Every suite runs on every mruby version and runner. Each job:
 
 The job summary shows the test counts of each job.
 
-Two more jobs run once, not per suite:
+Three more jobs run once, not per suite:
 
 - `Check the SPIR-V` makes the SPIR-V the repository ships (`SPIRV_FILES`) again from the shader sources (`SHADER_BUILD`), with a fixed glslang release, and fails if the result differs from what is committed. Then it runs `spirv-val` on that SPIR-V and fails if a module is rejected.
 - `Build the core alone` compiles the gem's core (`CORE_SOURCES`) with gcc and with clang, with `-Wall -Werror` and no mruby include path, and links it by itself (`CORE_LIBRARIES`).
+- `spin test` builds Spinel at a pinned commit (`SPINEL_COMMIT`) and runs the programs of the gem's binding for Spinel (`SPIN_TEST_DIR`) on lavapipe, x64 and arm64.
+
+The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fails unless they print what `spin test` expects of Spinel.
 
 ## How to copy it
 
@@ -43,6 +46,9 @@ Two more jobs run once, not per suite:
    | `GLSLANG_SHA256` | the sha256 of that release's Linux x86_64 tarball | `2c34071f…191ce` |
    | `CORE_SOURCES` | the C files of your core, which must build with nothing of mruby | `src/core/*.c` |
    | `CORE_LIBRARIES` | the libraries your core links against, without `-l` | `vulkan` |
+   | `SPIN_TEST_DIR` | the spin application whose `test/*.rb` programs `spin test` runs | `test/spinel` |
+   | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `4aba5e87…a916` |
+   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
 3. Nothing else needs to change. The matrix of mruby versions and runners is in the `test` job, if you need a different one.
@@ -138,6 +144,22 @@ for f in src/core/*.c; do cc -std=gnu99 -O2 -Wall -Werror -Isrc/core -c "$f" -o 
 echo 'int main(void) { return 0; }' > /tmp/core-main.c
 cc /tmp/core-main.c /tmp/gpu_*.o -lvulkan -o /tmp/core-alone
 ```
+
+### `SPIN_TEST_DIR`, `SPINEL_COMMIT` and `TWIN_TESTS`
+
+The binding for Spinel is tested with `spin test`, which compiles each `test/*.rb` of the directory it runs in and compares the program's output with its `test/*.rb.expected`. `SPIN_TEST_DIR` is such a directory: a spin application whose `spin.toml` names the repository root as a path dependency, so the programs run this checkout. A gem's mruby tests stay in `test/*.rb`, where `spin test` at the root would take them for its own, so the application has a directory of its own (`test/spinel` here, with its programs in `test/spinel/test/`).
+
+The `spin test` job, on `ubuntu-24.04` and `ubuntu-24.04-arm`:
+
+1. installs the toolchain, the Vulkan loader's development files and lavapipe
+2. restores Spinel from the cache, keyed by `SPINEL_COMMIT`, the OS and the architecture. On a miss it clones `https://github.com/matz/spinel` at that commit, runs `make deps && make && make install` with Ruby 3.4 (building Spinel needs Prism, which Ubuntu's Ruby 3.2 lacks), and caches the installed tree. The installed tree, not the build tree's `bin/` and `lib/`: the compiler also reads `builtins/` and `packages/`
+3. runs `spin test` in `SPIN_TEST_DIR`, with `XDG_CACHE_HOME` in the runner's temporary directory, and fails if a program fails
+
+`TWIN_TESTS` lists the programs that use only what both forms have. The `Test` job of the gem's own suite runs each with the mruby it has built, and compares the output with the same `.expected`. A program that prints anything else under mruby fails the job, so the two bindings cannot drift apart unnoticed.
+
+A gem without a binding for Spinel sets `SPIN_TEST_DIR: ''` and `TWIN_TESTS: ''`, which skips the steps.
+
+Move `SPINEL_COMMIT` in a pull request of its own: the first run after a move builds Spinel, and later runs restore it from the cache.
 
 ### `DOWNSTREAM`
 
