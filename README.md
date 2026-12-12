@@ -168,7 +168,7 @@ a = GPU::SFloat.new(1 << 20).seq
 loop { (a * 2 + 1 - 3 + 4).head(8) }   # four temporaries of 4 MB in each round
 ```
 
-On a Raspberry Pi 5 with 2 GB (V3D, a heap of 987 MiB), this loop used to raise `GPU::OutOfMemoryError` after 61 rounds. Now the buffers hold at most 128 MiB however long it runs.
+On a Raspberry Pi 5 with 2 GB (V3D, a heap of 987 MiB), this loop used to raise `GPU::OutOfMemoryError` after 60 to 80 rounds. Now the buffers hold at most 128 MiB however long it runs.
 
 The runtime starts a full GC in two places, both when a buffer is created:
 
