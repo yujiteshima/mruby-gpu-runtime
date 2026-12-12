@@ -2,61 +2,84 @@
  *
  * These module functions moved here from mruby-gpu-narray together with the
  * Vulkan core, because they describe the device and the shared batch rather
- * than arrays. Their behaviour is unchanged.
+ * than arrays. Their behaviour is unchanged. They call the core
+ * (src/core/gpu_core.h), and raise what it reports.
  */
 #include "gpu_internal.h"
 #include <mruby/array.h>
 #include <mruby/hash.h>
 #include <mruby/string.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+/* ---- The collect hook (gpu_core_set_collect) ----
+ *
+ * The core decides when a GC must run for device memory (gpu_buffer.c,
+ * "Memory and the GC"), and this runs it. mrb_full_gc does nothing while the
+ * GC is disabled (GC.disable) or objects are being iterated
+ * (ObjectSpace.each_object): then no GC runs, and the core counts none. */
+
+static mrb_state *g_mrb = NULL;
+
+static int gpu_mrb_collect(void) {
+  mrb_state *mrb = g_mrb;
+  if (!mrb || mrb->gc.disabled || mrb->gc.iterating) return 0;
+  mrb_full_gc(mrb);
+  return 1;
+}
+
+void gpu_mrb_collect_for(mrb_state *mrb) {
+  g_mrb = mrb;
+}
+
+/* Start the device, or raise why it cannot start. */
+static void start(mrb_state *mrb) {
+  if (gpu_core_start() != 0) gpu_mrb_raise_last(mrb);
+}
+
 static mrb_value gpu_s_device_name(mrb_state *mrb, mrb_value self) {
-  gpu_ensure_initialized(mrb);
-  VkPhysicalDeviceProperties props;
-  vkGetPhysicalDeviceProperties(g_ctx.physical_device, &props);
-  return mrb_str_new_cstr(mrb, props.deviceName);
+  start(mrb);
+  return mrb_str_new_cstr(mrb, gpu_core_device_name());
 }
 
 static mrb_value gpu_s_info(mrb_state *mrb, mrb_value self) {
-  gpu_ensure_initialized(mrb);
-  VkPhysicalDeviceProperties props;
-  vkGetPhysicalDeviceProperties(g_ctx.physical_device, &props);
-
+  start(mrb);
   char api_ver[32];
   snprintf(api_ver, sizeof(api_ver), "%d.%d.%d",
-    VK_VERSION_MAJOR(props.apiVersion),
-    VK_VERSION_MINOR(props.apiVersion),
-    VK_VERSION_PATCH(props.apiVersion));
+    (int)gpu_core_device_api_major(),
+    (int)gpu_core_device_api_minor(),
+    (int)gpu_core_device_api_patch());
 
   mrb_value h = mrb_hash_new(mrb);
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_cstr(mrb, "device")),
-               mrb_str_new_cstr(mrb, props.deviceName));
+               mrb_str_new_cstr(mrb, gpu_core_device_name()));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_cstr(mrb, "api_version")),
                mrb_str_new_cstr(mrb, api_ver));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_cstr(mrb, "backend")),
-               mrb_str_new_cstr(mrb, "Vulkan"));
+               mrb_str_new_cstr(mrb, gpu_core_backend()));
   /* The dispatch bound, so callers (and bug reports) can see the largest
    * array a single operation can cover: max_workgroups * 256 elements. */
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_cstr(mrb, "max_workgroups")),
-               mrb_fixnum_value((mrb_int)g_ctx.max_workgroups));
+               mrb_fixnum_value((mrb_int)gpu_core_max_workgroups()));
   /* Which of GPU.devices this is. */
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "device_index")),
-               mrb_fixnum_value((mrb_int)g_ctx.device_index));
+               mrb_fixnum_value((mrb_int)gpu_core_device_index()));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "device_type")),
-               mrb_symbol_value(mrb_intern_cstr(mrb, gpu_device_type_name(g_ctx.device_type))));
+               mrb_symbol_value(mrb_intern_cstr(mrb,
+                 gpu_core_device_type_name(gpu_core_device_type()))));
   /* The optional features, true when the device has one and the runtime has
    * turned it on: the same answers as gpu_rt_context_has_feature. The keys
    * are part of the interface (README.md, "Devices and features"). */
   mrb_value f = mrb_hash_new(mrb);
   mrb_hash_set(mrb, f, mrb_symbol_value(mrb_intern_lit(mrb, "storage_8bit")),
-               mrb_bool_value(g_ctx.features[GPU_RT_FEATURE_STORAGE_8BIT]));
+               mrb_bool_value(gpu_core_has_feature(GPU_CORE_FEATURE_STORAGE_8BIT)));
   mrb_hash_set(mrb, f, mrb_symbol_value(mrb_intern_lit(mrb, "timestamp_query")),
-               mrb_bool_value(g_ctx.features[GPU_RT_FEATURE_TIMESTAMP_QUERY]));
+               mrb_bool_value(gpu_core_has_feature(GPU_CORE_FEATURE_TIMESTAMP_QUERY)));
   mrb_hash_set(mrb, f, mrb_symbol_value(mrb_intern_lit(mrb, "subgroups")),
-               mrb_bool_value(g_ctx.features[GPU_RT_FEATURE_SUBGROUPS]));
+               mrb_bool_value(gpu_core_has_feature(GPU_CORE_FEATURE_SUBGROUPS)));
   mrb_hash_set(mrb, f, mrb_symbol_value(mrb_intern_lit(mrb, "memory_budget")),
-               mrb_bool_value(g_ctx.features[GPU_RT_FEATURE_MEMORY_BUDGET]));
+               mrb_bool_value(gpu_core_has_feature(GPU_CORE_FEATURE_MEMORY_BUDGET)));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "features")), f);
   return h;
 }
@@ -67,25 +90,20 @@ static mrb_value gpu_s_info(mrb_state *mrb, mrb_value self) {
  * :discrete, :virtual, :cpu (a software rasterizer) or :other. Does not start
  * the device, so it can be called before GPU.device=. */
 static mrb_value gpu_s_devices(mrb_state *mrb, mrb_value self) {
-  uint32_t count = 0;
-  GpuDeviceEntry *entries = gpu_devices_list(mrb, &count);
-  /* Copied out first: building the Ruby objects can raise, and `entries` is
-   * not the GC's. A machine has a handful of devices. */
-  enum { MAX_LISTED = 64 };
-  static GpuDeviceEntry listed[MAX_LISTED];
-  if (count > MAX_LISTED) count = MAX_LISTED;
-  for (uint32_t i = 0; i < count; i++) listed[i] = entries[i];
-  free(entries);
+  /* The core keeps the list, so building the Ruby objects may raise. */
+  long count = gpu_core_devices();
+  if (count < 0) gpu_mrb_raise_last(mrb);
 
   mrb_value ary = mrb_ary_new_capa(mrb, (mrb_int)count);
-  for (uint32_t i = 0; i < count; i++) {
+  for (long i = 0; i < count; i++) {
     mrb_value d = mrb_hash_new(mrb);
     mrb_hash_set(mrb, d, mrb_symbol_value(mrb_intern_lit(mrb, "index")),
                  mrb_fixnum_value((mrb_int)i));
     mrb_hash_set(mrb, d, mrb_symbol_value(mrb_intern_lit(mrb, "name")),
-                 mrb_str_new_cstr(mrb, listed[i].name));
+                 mrb_str_new_cstr(mrb, gpu_core_devices_name(i)));
     mrb_hash_set(mrb, d, mrb_symbol_value(mrb_intern_lit(mrb, "type")),
-                 mrb_symbol_value(mrb_intern_cstr(mrb, gpu_device_type_name(listed[i].type))));
+                 mrb_symbol_value(mrb_intern_cstr(mrb,
+                   gpu_core_device_type_name(gpu_core_devices_type(i)))));
     mrb_ary_push(mrb, ary, d);
   }
   return ary;
@@ -104,17 +122,19 @@ static mrb_value gpu_s_devices(mrb_state *mrb, mrb_value self) {
 static mrb_value gpu_s_set_device(mrb_state *mrb, mrb_value self) {
   mrb_value v;
   mrb_get_args(mrb, "o", &v);
+  long r;
   if (mrb_nil_p(v)) {
-    gpu_device_choose(mrb, 0, 0, NULL);
+    r = gpu_core_device_choose(0, 0, NULL);
   } else if (mrb_integer_p(v)) {
-    gpu_device_choose(mrb, 1, mrb_integer(v), NULL);
+    r = gpu_core_device_choose(1, (long)mrb_integer(v), NULL);
   } else if (mrb_string_p(v)) {
-    gpu_device_choose(mrb, 0, 0, mrb_string_value_cstr(mrb, &v));
+    r = gpu_core_device_choose(0, 0, mrb_string_value_cstr(mrb, &v));
   } else {
     mrb_raisef(mrb, E_TYPE_ERROR,
       "GPU.device= takes an index (Integer), a name (String) or nil, got %s",
       mrb_obj_classname(mrb, v));
   }
+  if (r != 0) gpu_mrb_raise_last(mrb);
   return v;
 }
 
@@ -122,13 +142,13 @@ static mrb_value gpu_s_set_device(mrb_state *mrb, mrb_value self) {
  * result does this implicitly; call it yourself to time a batch, or before
  * handing a buffer to something outside this library. */
 static mrb_value gpu_s_sync(mrb_state *mrb, mrb_value self) {
-  gpu_flush(mrb, GPU_FLUSH_SYNC);
+  if (gpu_core_sync() != 0) gpu_mrb_raise_last(mrb);
   return mrb_nil_value();
 }
 
 /* GPU.pending -> Integer: dispatches recorded but not yet submitted. */
 static mrb_value gpu_s_pending(mrb_state *mrb, mrb_value self) {
-  return mrb_fixnum_value((mrb_int)g_ctx.batch_dispatches);
+  return mrb_fixnum_value((mrb_int)gpu_core_pending());
 }
 
 /* GPU.sync_mode -> :deferred | :eager
@@ -138,18 +158,19 @@ static mrb_value gpu_s_pending(mrb_state *mrb, mrb_value self) {
  * behaviour before batching existed, kept for measuring the difference. */
 static mrb_value gpu_s_sync_mode(mrb_state *mrb, mrb_value self) {
   /* Two literals, not one ternary: mrb_intern_lit takes sizeof its argument. */
-  return mrb_symbol_value(g_ctx.eager ? mrb_intern_lit(mrb, "eager")
-                                      : mrb_intern_lit(mrb, "deferred"));
+  return mrb_symbol_value(gpu_core_sync_mode() ? mrb_intern_lit(mrb, "eager")
+                                               : mrb_intern_lit(mrb, "deferred"));
 }
 
 static mrb_value gpu_s_set_sync_mode(mrb_state *mrb, mrb_value self) {
   mrb_sym mode;
   mrb_get_args(mrb, "n", &mode);
   if (mode == mrb_intern_lit(mrb, "eager")) {
-    g_ctx.eager = 1;
-    gpu_flush(mrb, GPU_FLUSH_SYNC_MODE);   /* nothing may stay queued once the mode says nothing is */
+    /* Nothing may stay queued once the mode says nothing is: the core runs
+     * the batch. */
+    if (gpu_core_set_sync_mode(1) != 0) gpu_mrb_raise_last(mrb);
   } else if (mode == mrb_intern_lit(mrb, "deferred")) {
-    g_ctx.eager = 0;
+    gpu_core_set_sync_mode(0);
   } else {
     mrb_raisef(mrb, E_ARGUMENT_ERROR,
       "GPU.sync_mode must be :deferred or :eager, got :%n", mode);
@@ -159,8 +180,13 @@ static mrb_value gpu_s_set_sync_mode(mrb_state *mrb, mrb_value self) {
 
 /* ---- Buffer memory (gpu_buffer.c, "Memory and the GC") ---- */
 
-static mrb_value bytes_value(mrb_state *mrb, VkDeviceSize n) {
-  return mrb_int_value(mrb, n > (VkDeviceSize)MRB_INT_MAX ? MRB_INT_MAX : (mrb_int)n);
+static mrb_value bytes_value(mrb_state *mrb, long n) {
+  return mrb_int_value(mrb, (unsigned long)n > (unsigned long)MRB_INT_MAX ? MRB_INT_MAX
+                                                                         : (mrb_int)n);
+}
+
+static mrb_value stat_value(mrb_state *mrb, long stat) {
+  return bytes_value(mrb, gpu_core_memory(stat));
 }
 
 /* GPU.memory -> { bytes:, buffers:, peak_bytes:, heap_bytes:, gc_threshold:,
@@ -191,40 +217,41 @@ static mrb_value bytes_value(mrb_state *mrb, VkDeviceSize n) {
  *
  * Starts the device, like GPU.info. */
 static mrb_value gpu_s_memory(mrb_state *mrb, mrb_value self) {
-  gpu_ensure_initialized(mrb);
+  start(mrb);
+  const long limit = gpu_core_memory(GPU_CORE_MEMORY_LIMIT);
   mrb_value h = mrb_hash_new(mrb);
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "bytes")),
-               bytes_value(mrb, g_ctx.mem_bytes));
+               stat_value(mrb, GPU_CORE_MEMORY_BYTES));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "buffers")),
-               mrb_int_value(mrb, (mrb_int)g_ctx.mem_buffers));
+               stat_value(mrb, GPU_CORE_MEMORY_BUFFERS));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "peak_bytes")),
-               bytes_value(mrb, g_ctx.mem_peak));
+               stat_value(mrb, GPU_CORE_MEMORY_PEAK_BYTES));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "heap_bytes")),
-               bytes_value(mrb, g_ctx.mem_heap));
+               stat_value(mrb, GPU_CORE_MEMORY_HEAP_BYTES));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "gc_threshold")),
-               bytes_value(mrb, g_ctx.mem_gc_step));
+               stat_value(mrb, GPU_CORE_MEMORY_GC_THRESHOLD));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "gc_runs")),
-               mrb_int_value(mrb, (mrb_int)g_ctx.gc_runs));
+               stat_value(mrb, GPU_CORE_MEMORY_GC_RUNS));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "gc_retries")),
-               mrb_int_value(mrb, (mrb_int)g_ctx.gc_retries));
+               stat_value(mrb, GPU_CORE_MEMORY_GC_RETRIES));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "limit")),
-               g_ctx.mem_limit ? bytes_value(mrb, g_ctx.mem_limit) : mrb_nil_value());
+               limit ? bytes_value(mrb, limit) : mrb_nil_value());
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "pool_bytes")),
-               bytes_value(mrb, g_ctx.pool.bytes));
+               stat_value(mrb, GPU_CORE_MEMORY_POOL_BYTES));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "pool_buffers")),
-               mrb_int_value(mrb, (mrb_int)g_ctx.pool.count));
+               stat_value(mrb, GPU_CORE_MEMORY_POOL_BUFFERS));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "pool_limit")),
-               bytes_value(mrb, g_ctx.pool.limit));
+               stat_value(mrb, GPU_CORE_MEMORY_POOL_LIMIT));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "pool_hits")),
-               bytes_value(mrb, g_ctx.pool.hits));
+               stat_value(mrb, GPU_CORE_MEMORY_POOL_HITS));
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "pool_misses")),
-               bytes_value(mrb, g_ctx.pool.misses));
+               stat_value(mrb, GPU_CORE_MEMORY_POOL_MISSES));
   return h;
 }
 
 /* The argument of GPU.gc_threshold=, GPU.memory_limit= and GPU.pool_limit=: nil, or a number
  * of bytes that is not negative. Returns 0 for nil. */
-static int bytes_arg(mrb_state *mrb, const char *name, VkDeviceSize *out) {
+static int bytes_arg(mrb_state *mrb, const char *name, long *out) {
   mrb_value v;
   mrb_get_args(mrb, "o", &v);
   *out = 0;
@@ -236,7 +263,8 @@ static int bytes_arg(mrb_state *mrb, const char *name, VkDeviceSize *out) {
   if (mrb_integer(v) < 0) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "%s takes a number of bytes, and %v is negative", name, v);
   }
-  *out = (VkDeviceSize)mrb_integer(v);
+  /* An mrb_int above LONG_MAX only where long is 32 bits: as good as no limit. */
+  *out = (uint64_t)mrb_integer(v) > (uint64_t)LONG_MAX ? LONG_MAX : (long)mrb_integer(v);
   return 1;
 }
 
@@ -247,10 +275,9 @@ static int bytes_arg(mrb_state *mrb, const char *name, VkDeviceSize *out) {
  * fails. nil is the default again, an eighth of the heap and at most 256 MiB.
  * Does not start the device. */
 static mrb_value gpu_s_set_gc_threshold(mrb_state *mrb, mrb_value self) {
-  VkDeviceSize bytes;
-  g_ctx.gc_threshold_set = bytes_arg(mrb, "GPU.gc_threshold=", &bytes);
-  g_ctx.gc_threshold = bytes;
-  if (g_ctx.initialized) gpu_memory_configure();
+  long bytes;
+  int set = bytes_arg(mrb, "GPU.gc_threshold=", &bytes);
+  gpu_core_set_gc_threshold(set ? bytes : -1);
   return mrb_get_arg1(mrb);
 }
 
@@ -266,12 +293,11 @@ static mrb_value gpu_s_set_gc_threshold(mrb_state *mrb, mrb_value self) {
  * pool, so that it counts from the buffers in use. Does not start the
  * device. */
 static mrb_value gpu_s_set_memory_limit(mrb_state *mrb, mrb_value self) {
-  VkDeviceSize bytes;
+  long bytes;
   if (bytes_arg(mrb, "GPU.memory_limit=", &bytes) && bytes == 0) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "GPU.memory_limit= takes a number of bytes above 0, or nil");
   }
-  g_ctx.mem_limit = bytes;
-  if (g_ctx.initialized) gpu_memory_pool_clear();
+  gpu_core_set_memory_limit(bytes);   /* 0, for nil, is none */
   return mrb_get_arg1(mrb);
 }
 
@@ -285,14 +311,15 @@ static mrb_value gpu_s_set_memory_limit(mrb_state *mrb, mrb_value self) {
  * memory, and at least 4096 bytes. A pool that holds more than a new limit
  * gives the oldest buffers back at once. Does not start the device. */
 static mrb_value gpu_s_set_pool_limit(mrb_state *mrb, mrb_value self) {
-  VkDeviceSize bytes;
-  g_ctx.pool_limit_set = bytes_arg(mrb, "GPU.pool_limit=", &bytes);
-  g_ctx.pool_limit = bytes;
-  if (g_ctx.initialized) gpu_memory_configure();
+  long bytes;
+  int set = bytes_arg(mrb, "GPU.pool_limit=", &bytes);
+  gpu_core_set_pool_limit(set ? bytes : -1);
   return mrb_get_arg1(mrb);
 }
 
 void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
+  gpu_mrb_collect_for(mrb);
+  gpu_core_set_collect(gpu_mrb_collect);
   struct RClass *gpu = mrb_define_module(mrb, "GPU");
   mrb_define_module_function(mrb, gpu, "device_name", gpu_s_device_name, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, gpu, "info",        gpu_s_info,        MRB_ARGS_NONE());
@@ -319,5 +346,9 @@ void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
 }
 
 void mrb_mruby_gpu_runtime_gem_final(mrb_state *mrb) {
-  gpu_shutdown(mrb);
+  (void)mrb;
+  gpu_core_shutdown();   /* calls the profiler's shutdown hook */
+  gpu_core_set_profiler(NULL);
+  gpu_core_set_collect(NULL);
+  g_mrb = NULL;
 }

@@ -7,6 +7,15 @@ MRuby::Gem::Specification.new('mruby-gpu-runtime') do |spec|
   # Only dependency is the Vulkan loader.
   spec.linker.libraries << 'vulkan'
 
+  # The core (src/core/, gpu_core.h): plain C with no mruby header, under the
+  # binding for mruby in src/ and the binding for Spinel (docs/spinel.md).
+  # mruby compiles src/*.c by itself; the core is added.
+  spec.cc.include_paths << File.join(dir, 'src/core')
+  spec.objs += Dir.glob(File.join(dir, 'src/core/*.c')).map { |f|
+    objfile(f.relative_path_from(dir).pathmap("#{build_dir}/%X"))
+  }
+  spec.export_include_paths << File.join(dir, 'src/core')
+
   # gpu_runtime.h is for the gems built on this one. mruby 4.0 adds a
   # dependency's include/ only to the gems that list it directly, so export it
   # explicitly: mruby-gpu-kernel reaches it through mruby-gpu-narray.

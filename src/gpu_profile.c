@@ -62,6 +62,13 @@
  * The core calls the hooks only while gpu_profiling is set. With no profile
  * running, the cost is a test of that int at each hook: no clock is read,
  * nothing is allocated, and no command is added to the batch.
+ *
+ * ---- Where it lives ----
+ *
+ * The profiler is code of the binding for mruby, registered with the core
+ * as a table of hooks (gpu_core_set_profiler). It still reads the core's
+ * context and runs its batch through gpu_core_internal.h; giving it an
+ * interface of its own is a later step (docs/spinel.md).
  */
 #include "gpu_internal.h"
 #include <mruby/array.h>
@@ -75,9 +82,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
-int gpu_profiling = 0;
+/* gpu_profiling is the core's (gpu_vulkan.c): the profiler sets it while a
+ * GPU.profile block runs. */
 
 #define NOT_RUN UINT32_MAX
 
@@ -166,24 +173,12 @@ static uint32_t intern_label(const char *s) {
   return P.nl++;
 }
 
-/* macOS counts CLOCK_MONOTONIC in whole microseconds, and its
- * CLOCK_MONOTONIC_RAW in nanoseconds. Linux counts both in nanoseconds, and
- * only CLOCK_MONOTONIC follows the same rate as the rest of the system. */
-#ifdef __APPLE__
-#define GPU_PROFILE_CLOCK CLOCK_MONOTONIC_RAW
-#else
-#define GPU_PROFILE_CLOCK CLOCK_MONOTONIC
-#endif
+/* ---- Hooks (gpu_core_profiler in gpu_core_internal.h) ----
+ *
+ * The core calls them while gpu_profiling is set; gpu_profile_define
+ * registers them. gpu_profile_now, the clock, is the core's. */
 
-uint64_t gpu_profile_now(void) {
-  struct timespec ts;
-  clock_gettime(GPU_PROFILE_CLOCK, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-/* ---- Hooks (see gpu_internal.h) ---- */
-
-void gpu_profile_batch_begin(VkCommandBuffer cmd) {
+static void gpu_profile_batch_begin(VkCommandBuffer cmd) {
   P.batch_first = P.nd;
   P.batch_queries = P.timestamps;
   if (P.batch_queries) {
@@ -192,14 +187,14 @@ void gpu_profile_batch_begin(VkCommandBuffer cmd) {
   }
 }
 
-int gpu_profile_batch_full(void) {
+static int gpu_profile_batch_full(void) {
   /* The first timestamp, one per dispatch so far, and one for the next. */
   return P.batch_queries && (uint64_t)g_ctx.batch_dispatches + 2 > GPU_PROFILE_QUERIES;
 }
 
-void gpu_profile_dispatch(VkCommandBuffer cmd, uint32_t index, const char *label,
-                          uint32_t group_x, uint32_t group_y, uint32_t group_z,
-                          uint64_t record_start) {
+static void gpu_profile_dispatch(VkCommandBuffer cmd, uint32_t index, const char *label,
+                                 uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                                 uint64_t record_start) {
   uint32_t query = 0;
   if (P.batch_queries && index + 1 < GPU_PROFILE_QUERIES) {
     query = index + 1;
@@ -226,7 +221,7 @@ static uint64_t ticks_ns(uint64_t ticks) {
   return (uint64_t)((double)ticks * (double)g_ctx.timestamp_period + 0.5);
 }
 
-void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, int ok) {
+static void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, int ok) {
   const uint32_t first = P.batch_first, last = P.nd;
   const int queries = P.batch_queries;
   P.batch_first = P.nd;
@@ -299,7 +294,7 @@ void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, in
   }
 }
 
-void gpu_profile_transfer(VkDeviceSize bytes, uint64_t start, uint64_t end) {
+static void gpu_profile_transfer(VkDeviceSize bytes, uint64_t start, uint64_t end) {
   if (!ROOM(P.t, P.nt, P.ct)) {
     P.lost++;
     return;
@@ -310,13 +305,22 @@ void gpu_profile_transfer(VkDeviceSize bytes, uint64_t start, uint64_t end) {
   t->end = end > start ? end : start;
 }
 
-void gpu_profile_shutdown(void) {
+static void gpu_profile_shutdown(void) {
   if (P.pool != VK_NULL_HANDLE) vkDestroyQueryPool(g_ctx.device, P.pool, NULL);
   P.pool = VK_NULL_HANDLE;
   log_clear();
   P.depth = 0;
   gpu_profiling = 0;
 }
+
+static const gpu_core_profiler profiler_hooks = {
+  gpu_profile_batch_begin,
+  gpu_profile_batch_full,
+  gpu_profile_dispatch,
+  gpu_profile_batch_done,
+  gpu_profile_transfer,
+  gpu_profile_shutdown,
+};
 
 /* ---- A finished profile (GPU::Profile) ----
  *
@@ -399,10 +403,7 @@ static GpuProfile *profile_extract(const ProfMark *m, uint64_t end) {
   r->period = g_ctx.timestamp_period;
   r->valid_bits = g_ctx.timestamp_valid_bits;
   r->lost = P.lost;
-  VkPhysicalDeviceProperties props;
-  vkGetPhysicalDeviceProperties(g_ctx.physical_device, &props);
-  memcpy(r->device, props.deviceName, sizeof(r->device));
-  r->device[sizeof(r->device) - 1] = '\0';
+  snprintf(r->device, sizeof(r->device), "%s", gpu_core_device_name());
   return r;
 }
 
@@ -410,11 +411,11 @@ static GpuProfile *profile_extract(const ProfMark *m, uint64_t end) {
 
 /* `opt` is the timestamps: keyword, or undef when it was not given. */
 static void profile_open(mrb_state *mrb, mrb_value opt, ProfMark *m) {
-  gpu_ensure_initialized(mrb);
+  if (gpu_core_start() != 0) gpu_mrb_raise_last(mrb);
   const int given = !mrb_undef_p(opt);
   const int want = given ? mrb_test(opt) : 1;
   if (P.depth == 0) {
-    const int ts = want && g_ctx.features[GPU_RT_FEATURE_TIMESTAMP_QUERY];
+    const int ts = want && g_ctx.features[GPU_CORE_FEATURE_TIMESTAMP_QUERY];
     if (ts && P.pool == VK_NULL_HANDLE) {
       VkQueryPoolCreateInfo qi = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -424,11 +425,12 @@ static void profile_open(mrb_state *mrb, mrb_value opt, ProfMark *m) {
       VkResult r = vkCreateQueryPool(g_ctx.device, &qi, NULL, &P.pool);
       if (r != VK_SUCCESS) {
         P.pool = VK_NULL_HANDLE;
-        gpu_fail(mrb, r, "vkCreateQueryPool", "GPU.profile");
+        gpu_fail_vk(r, "vkCreateQueryPool", "GPU.profile");
+        gpu_mrb_raise_last(mrb);
       }
     }
     /* What was recorded before the block runs now, and is not recorded. */
-    gpu_flush(mrb, GPU_FLUSH_PROFILE);
+    if (gpu_flush(GPU_FLUSH_PROFILE) != 0) gpu_mrb_raise_last(mrb);
     log_clear();
     P.asked = want;
     P.timestamps = ts;
@@ -441,7 +443,7 @@ static void profile_open(mrb_state *mrb, mrb_value opt, ProfMark *m) {
         want ? "true" : "false", P.asked ? "true" : "false");
     }
     /* The outer profile records this one. */
-    gpu_flush(mrb, GPU_FLUSH_PROFILE);
+    if (gpu_flush(GPU_FLUSH_PROFILE) != 0) gpu_mrb_raise_last(mrb);
   }
   P.depth++;
   m->d0 = P.nd;
@@ -466,7 +468,7 @@ static mrb_value profile_body(mrb_state *mrb, void *data) {
   ProfMark *m = (ProfMark *)data;
   mrb_yield_argv(mrb, m->blk, 0, NULL);
   /* The block's dispatches that still wait run now, so each has its time. */
-  if (g_ctx.batch_recording) gpu_flush(mrb, GPU_FLUSH_PROFILE);
+  if (g_ctx.batch_recording && gpu_flush(GPU_FLUSH_PROFILE) != 0) gpu_mrb_raise_last(mrb);
   return mrb_nil_value();
 }
 
@@ -917,6 +919,7 @@ static mrb_value profile_inspect(mrb_state *mrb, mrb_value self) {
 }
 
 void gpu_profile_define(mrb_state *mrb, struct RClass *gpu) {
+  gpu_core_set_profiler(&profiler_hooks);
   mrb_define_module_function(mrb, gpu, "profile", gpu_s_profile,
                              MRB_ARGS_KEY(1, 0) | MRB_ARGS_BLOCK());
   mrb_define_module_function(mrb, gpu, "profiling?", gpu_s_profiling, MRB_ARGS_NONE());
