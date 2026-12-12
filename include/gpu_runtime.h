@@ -284,7 +284,12 @@ typedef struct gpu_rt_buffer_desc {
  * calling C function has made are in mruby's GC arena, and a buffer that is
  * not wrapped yet is not the GC's, so nothing the caller still uses is
  * freed, as long as the object of every buffer it uses is reachable (see
- * gpu_rt_buffer_get()). */
+ * gpu_rt_buffer_get()). An object that only a C local variable knows is not
+ * reachable once the function has restored the GC arena
+ * (mrb_gc_arena_restore), or has taken the object out of an Array or another
+ * container: its buffer is then freed here, and using the handle afterwards
+ * is a use after free. Protect such an object with mrb_gc_protect(), or keep
+ * it in something reachable, until the last use of its buffer. */
 gpu_rt_buffer *gpu_rt_buffer_create(mrb_state *mrb, gpu_rt_context *ctx,
                                     const gpu_rt_buffer_desc *desc);
 

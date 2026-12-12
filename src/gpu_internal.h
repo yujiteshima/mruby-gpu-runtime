@@ -134,6 +134,7 @@ typedef struct {
   GpuBuffer **graveyard;         /* buffers whose Ruby owner died while a batch still referenced them */
   size_t graveyard_len;
   size_t graveyard_cap;
+  VkDeviceSize graveyard_bytes;  /* device memory those buffers hold */
 
   /* ---- Device choice and features (see "Devices" in gpu_vulkan.c) ---- */
   int      instance_ready;       /* `instance` exists; it can before the device does */
@@ -153,7 +154,7 @@ typedef struct {
   VkDeviceSize mem_heap;         /* the heap buffers come from: its size, or its budget if smaller */
   VkDeviceSize mem_gc_step;      /* mem_bytes may grow by this much before the runtime starts a GC */
   VkDeviceSize mem_gc_base;      /* the least mem_bytes has been since the last GC the runtime started */
-  uint32_t     gc_runs;          /* GCs the runtime started */
+  uint32_t     gc_runs;          /* GCs the runtime started, and that ran */
   uint32_t     gc_retries;       /* of those, after an allocation failed */
   int          gc_threshold_set; /* GPU.gc_threshold= named a step, and it wins over the default */
   VkDeviceSize gc_threshold;     /* that step, when gc_threshold_set; 0 = never start a GC early */

@@ -531,6 +531,7 @@ static void bury_graveyard(mrb_state *mrb) {
     gpu_buffer_free_now(mrb, g_ctx.graveyard[i]);
   }
   g_ctx.graveyard_len = 0;
+  g_ctx.graveyard_bytes = 0;
 }
 
 void gpu_flush(mrb_state *mrb, GpuFlushReason why) {

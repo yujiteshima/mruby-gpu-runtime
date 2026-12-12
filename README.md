@@ -173,13 +173,14 @@ On a Raspberry Pi 5 with 2 GB (V3D, a heap of 987 MiB), this loop used to raise 
 The runtime starts a full GC in two places, both when a buffer is created:
 
 1. **Early, by a threshold.** When the memory of the buffers would grow by more than the threshold, the GC runs first. The growth is counted from what the buffers held after the last GC that the runtime started, or from the least they have held since then. So the runtime does not need to know when mruby runs a GC of its own: the buffers which that GC frees lower the count. Unreachable buffers never hold much more than the threshold.
-2. **When an allocation fails.** When the device, or the host, has no memory for a buffer, the GC runs and the allocation is tried once more. `GPU::OutOfMemoryError` is raised only if that fails too. This covers what the threshold does not see: memory that other programs hold, and what a small buffer costs the device beyond its size.
+2. **When an allocation fails.** When the device, or the host, has no memory for a buffer, the GC runs and the allocation is tried once more. `GPU::OutOfMemoryError` is raised only if that fails too. This covers what the threshold does not see: memory that other programs hold, what a small buffer costs the device beyond its size, and the number of allocations a device allows (`maxMemoryAllocationCount`), which neither rule counts.
 
 - **The threshold** is an eighth of the heap that buffers come from, and at most 256 MiB. The heap is the device's (`VkPhysicalDeviceMemoryProperties`), or its budget where the device has `VK_EXT_memory_budget` and reports a smaller one. The budget is read once, when the device starts. On the Raspberry Pi 5 above the threshold is 123 MiB, and on a Mac with 32 GB it is 256 MiB.
-- **The batch.** A buffer that a recorded dispatch still uses is not freed when the GC collects it, but after the batch has run. So after either GC, if such buffers wait, the runtime runs the batch. `GPU.profile` shows that as a wait with the reason `:memory`. It is one more early sync point, like a full batch.
+- **Large arrays.** When a new buffer is larger than a quarter of the threshold, the threshold counts as four times that buffer for this creation, and at most as half the heap. So at most one creation in four starts a GC, however large the arrays are. Without this, arrays larger than half the threshold (62 MiB on the Pi, a 4096x4096 float32 image) would start a full GC at every creation.
+- **The batch.** A buffer that a recorded dispatch still uses is not freed when the GC collects it, but after the batch has run. After a failed allocation, the runtime therefore runs the batch if any such buffer waits. After an early GC, it runs the batch only when the buffers that wait hold a threshold's worth: the temporaries of the expression being evaluated are usually among them, and running the batch for those few would cut every batch short. What still waits is freed at the next sync point. `GPU.profile` shows a batch run for this reason as a wait with the reason `:memory`. It is one more early sync point, like a full batch. The profile does not show the host time of the GC itself.
 - **What the GC frees** is what nothing reaches, as always. In a gem's C code, the objects made since the function was called are in mruby's GC arena, the arguments and `self` are on the VM stack, and a buffer that is not wrapped yet is not a GC object. So `gpu_rt_buffer_create` frees nothing that its caller still uses, as long as the caller keeps the object of each buffer reachable, which `gpu_rt_buffer_get` already asks for. A gem that restores the GC arena itself must keep its buffers reachable some other way. The GC runs between two allocations, never during one.
-- **`GC.disable`** also stops the GCs that the runtime starts. A failed allocation then raises at once.
-- **The cost** is one full GC for each threshold's worth of new buffers. In the loop above that is one GC in 7.5 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
+- **`GC.disable`** also stops the GCs that the runtime starts, and so does a block of `ObjectSpace.each_object` while it runs. No GC is counted then. A failed allocation still runs the batch if freed buffers wait for it, is tried once more, and then raises.
+- **The cost** is one full GC for each threshold's worth of new buffers, or one for every four buffers when they are large. In the loop above that is one GC in 7.5 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
 
 `GPU.memory` reports what the buffers hold and what the runtime did:
 
@@ -191,12 +192,12 @@ GPU.memory
 
 | Key | |
 |---|---|
-| `:bytes` | Device memory the buffers hold now: the sizes the runtime asked the device for. It includes buffers that the GC has collected and that wait for their batch. |
+| `:bytes` | Device memory the buffers hold now: the sizes the runtime asked the device for, which can be less than what the device uses (4 bytes for an array of one float on MoltenVK, where the device uses a page). It includes buffers that the GC has collected and that wait for their batch. |
 | `:buffers` | How many buffers that is. |
 | `:peak_bytes` | The most `:bytes` has been. |
 | `:heap_bytes` | The heap, or its budget, that the default threshold comes from. |
 | `:gc_threshold` | The threshold in bytes; 0 when the early GC is off. |
-| `:gc_runs` | GCs that the runtime has started. |
+| `:gc_runs` | GCs that the runtime has started. One that could not run, because the GC was disabled, is not counted. |
 | `:gc_retries` | Of those, the ones after an allocation failed. |
 | `:limit` | `GPU.memory_limit`, or `nil`. |
 
