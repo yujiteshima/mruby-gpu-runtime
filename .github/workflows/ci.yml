@@ -31,7 +31,9 @@ env:
   # starts with "SKIP". 'true' here, because the script skips the C API tests
   # in a build without test/capi, and CI must not pass without them. Set it to
   # 'false' if your script skips tests on purpose on lavapipe. The DOWNSTREAM
-  # suites never check this: their scripts belong to other gems.
+  # suites never check this: their scripts belong to other gems. With 'true',
+  # the first `spin test` also fails when a program skips itself: only the run
+  # with GPU_CORE_GC_STRESS=1 (GC_STRESS) may skip one.
   FAIL_ON_SKIP: 'true'
 
   # Test-only gems inside this repository: directories relative to the
@@ -118,6 +120,17 @@ env:
   #
   # Leave it empty (TWIN_TESTS: '') when there are none.
   TWIN_TESTS: test/spinel/test/gpu_test.rb
+
+  # Whether the tests run once more with GPU_CORE_GC_STRESS=1, which makes the
+  # core collect before every creation of a buffer (docs/spinel.md, section
+  # 5): a binding that leaves an array in use unreachable then fails at once.
+  # With 'true', this gem's own suite runs a second time with it, and so does
+  # `spin test` when SPIN_TEST_DIR is set. A test that counts the core's
+  # collections cannot expect the same numbers then: it checks less, or a
+  # Spinel program skips itself (exit status 77).
+  #
+  # Set it to 'false' when the gem's tests do not create buffers.
+  GC_STRESS: 'true'
 
   # Gems that build on this one. Each line adds one suite, which builds those
   # gems on top of this checkout and runs their tests, so a change here that
@@ -412,6 +425,25 @@ jobs:
           status=0
           spin test | tee "$RUNNER_TEMP/spin-test.log" || status=$?
           echo "spin test, $RUNNER_ARCH: $(tail -1 "$RUNNER_TEMP/spin-test.log")" >> "$GITHUB_STEP_SUMMARY"
+          # Without GPU_CORE_GC_STRESS no program may skip itself (see FAIL_ON_SKIP).
+          if [ "$FAIL_ON_SKIP" = true ] && grep -q '^skip ' "$RUNNER_TEMP/spin-test.log"; then
+            echo "::error::spin test skipped a program: $(grep -m1 '^skip ' "$RUNNER_TEMP/spin-test.log")"
+            status=1
+          fi
+          exit "$status"
+
+      - name: Run spin test with GPU_CORE_GC_STRESS=1
+        # GC_STRESS: the same programs, with a collection before every
+        # creation. spin test builds nothing again; it runs each program.
+        if: env.SPIN_TEST_DIR != '' && env.GC_STRESS == 'true'
+        shell: bash
+        env:
+          GPU_CORE_GC_STRESS: '1'
+        run: |
+          cd "$SPIN_TEST_DIR"
+          status=0
+          spin test | tee "$RUNNER_TEMP/spin-test-stress.log" || status=$?
+          echo "spin test with GPU_CORE_GC_STRESS=1, $RUNNER_ARCH: $(tail -1 "$RUNNER_TEMP/spin-test-stress.log")" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
   test:
@@ -553,3 +585,19 @@ jobs:
           done
           echo "Both forms, mruby $MRUBY_VERSION, $RUNNER_ARCH: $count programs, $failed differ" >> "$GITHUB_STEP_SUMMARY"
           [ "$failed" -eq 0 ]
+
+      - name: Test with GPU_CORE_GC_STRESS=1
+        # GC_STRESS: this gem's own suite once more, with a collection before
+        # every creation of a buffer.
+        if: matrix.suite.repos == '' && env.GC_STRESS == 'true'
+        shell: bash
+        env:
+          GPU_CORE_GC_STRESS: '1'
+        run: |
+          "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$SUITE_TEST" | tee "$RUNNER_TEMP/test-stress.log"
+          echo "$SUITE_NAME with GPU_CORE_GC_STRESS=1, mruby $MRUBY_VERSION, $RUNNER_ARCH: $(grep -E '^[0-9]+ tests, ' "$RUNNER_TEMP/test-stress.log" | tail -1)" >> "$GITHUB_STEP_SUMMARY"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test-stress.log"
+          if [ "$FAIL_ON_SKIP" = true ] && grep -q '^SKIP' "$RUNNER_TEMP/test-stress.log"; then
+            echo "::error::$SUITE_TEST skipped tests: $(grep -m1 '^SKIP' "$RUNNER_TEMP/test-stress.log")"
+            exit 1
+          fi

@@ -563,6 +563,7 @@ long gpu_core_memory(long stat) {
     case GPU_CORE_MEMORY_POOL_LIMIT:   return clamp(g_ctx.pool.limit);
     case GPU_CORE_MEMORY_POOL_HITS:    return clamp(g_ctx.pool.hits);
     case GPU_CORE_MEMORY_POOL_MISSES:  return clamp(g_ctx.pool.misses);
+    case GPU_CORE_MEMORY_GC_STRESS:    return g_ctx.gc_stress;
     default:                           return -1;
   }
 }

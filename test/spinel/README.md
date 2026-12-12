@@ -48,6 +48,22 @@ before you commit it:
 spin test gpu_test.rb; ./build/test/gpu_test > test/gpu_test.rb.expected 2>&1
 ```
 
+## With the stress switch
+
+CI runs the programs once more with `GPU_CORE_GC_STRESS=1`. The core then
+also collects before every creation of a buffer, so a binding that leaves an
+array in use unreachable fails at once (README.md, "Memory and the GC"):
+
+```sh
+GPU_CORE_GC_STRESS=1 spin test    # 3/3 passed, 1 skipped
+```
+
+The programs print the same with it, except `collect_test.rb`, which counts
+the collections of the core's policy. It asks the core whether the switch is
+on (`GPU_CORE_MEMORY_GC_STRESS`), and if so skips itself with exit status 77,
+which `spin test` reports as a skip. Without the switch no program may skip:
+CI fails then.
+
 ## Both forms
 
 `gpu_test.rb` uses only what both forms have, so mruby runs it too:
@@ -85,3 +101,6 @@ Spinel. Git ignores `bin/`, `build/` and `.cache/` here.
 - Print no Float: `Float#to_s` differs between Spinel and mruby.
 - `GPU::Native` is spelled out. Spinel does not follow a constant that names a
   module (`N = GPU::Native`) to its functions or its constants.
+- A program prints the same with `GPU_CORE_GC_STRESS=1`, or skips itself then,
+  as `collect_test.rb` does. Counts of the core's collections and of the pool's
+  hits change with it.

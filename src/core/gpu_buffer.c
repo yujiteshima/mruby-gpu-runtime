@@ -97,6 +97,16 @@
  * of memory, and gpu_rt_buffer_wrap allocates an object, which can run GC
  * steps.
  *
+ * The stress switch finds callers that break that rule (docs/spinel.md,
+ * section 5). With GPU_CORE_GC_STRESS set to anything but "" or "0" when the
+ * core starts, the hook also runs before every creation, so a buffer that a
+ * caller leaves unreachable while it uses it is freed at once, and the
+ * caller's tests fail every time instead of once in many runs. This
+ * collection is not one of the core's: it counts in no statistic, starts no
+ * round of the pool and runs no batch, and the two GCs above still run when
+ * they would without it. It frees buffers sooner, though, so a test that
+ * counts the core's GCs or the pool's hits cannot expect the same numbers.
+ *
  * ---- The pool ----
  *
  * Creating a device buffer and freeing one are calls into the kernel: about
@@ -335,7 +345,8 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
   if (usage & GPU_CORE_BUFFER_STORAGE) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   if (usage & GPU_CORE_BUFFER_UNIFORM) vk_usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 
-  /* The early GC (see "Memory and the GC" above). */
+  /* The stress switch, then the early GC (see "Memory and the GC" above). */
+  if (g_ctx.gc_stress && g_collect) g_collect();
   int collected = 0;
   const VkDeviceSize step = memory_step(bytes);
   if (memory_step_passed(bytes, step)) {

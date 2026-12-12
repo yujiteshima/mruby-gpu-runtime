@@ -1105,9 +1105,10 @@ if Object.const_defined?(:GPURuntimeTest)
   # The tests that count the runtime's GCs need buffers that stay until the
   # runtime frees them. After GC.start, mruby runs no GC of its own for a
   # while, so that holds in a normal build. In a build with MRB_GC_STRESS,
-  # mruby runs a full GC at every allocation and frees them first: `lazy` is
-  # then false, and those tests only check that nothing fails and nothing in
-  # use is lost.
+  # mruby runs a full GC at every allocation and frees them first, and with
+  # GPU_CORE_GC_STRESS=1 the core collects before every creation of a buffer:
+  # `lazy` is then false, and those tests only check that nothing fails and
+  # nothing in use is lost.
   n = 1 << 16                                   # floats in one buffer: 256 KiB
   seq = (0...8).to_a
   fill = lambda { |b| b.write(Array.new(n, 0.0)); b }
@@ -1118,7 +1119,7 @@ if Object.const_defined?(:GPURuntimeTest)
   3.times { B.floats(8) }
   200.times { Object.new }
   lazy = GPU.memory[:buffers] >= count0 + 2
-  puts "NOTE  mruby's own GC frees buffers at once here (MRB_GC_STRESS?): the counts of the runtime's GCs are not tested" unless lazy
+  puts "NOTE  a GC frees buffers at once here (GPU_CORE_GC_STRESS=1, or MRB_GC_STRESS): the counts of the runtime's GCs are not tested" unless lazy
   # What one buffer of n floats counts for. The most of three: a GC of
   # mruby's that frees something else in between makes it look smaller.
   kept = []

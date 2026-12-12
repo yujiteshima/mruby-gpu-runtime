@@ -163,6 +163,7 @@ typedef struct {
   VkDeviceSize mem_gc_base;      /* the least mem_bytes has been since the last collection the core asked for */
   uint32_t     gc_runs;          /* collections the core asked for, and that ran */
   uint32_t     gc_retries;       /* of those, after an allocation failed */
+  int          gc_stress;        /* GPU_CORE_GC_STRESS: a collection before every creation, too */
   int          gc_threshold_set; /* GPU.gc_threshold= named a step, and it wins over the default */
   VkDeviceSize gc_threshold;     /* that step, when gc_threshold_set; 0 = never collect early */
   VkDeviceSize mem_limit;        /* GPU.memory_limit=; 0 = none */

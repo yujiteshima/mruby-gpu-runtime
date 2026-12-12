@@ -20,6 +20,13 @@ end
 
 GPU.pool_limit = 0      # a freed buffer goes back to the device at once
 one = unit
+# With GPU_CORE_GC_STRESS=1 the core also collects before every creation, so
+# what this program counts is not the policy's. spin test reports exit
+# status 77 as a skip, with the line printed before it as the reason.
+if GPU::Native.gpu_core_memory(GPU::Native::GPU_CORE_MEMORY_GC_STRESS) == 1
+  puts "GPU_CORE_GC_STRESS is on, and this program counts the collections of the core's policy"
+  exit 77
+end
 GC.start
 puts "== 2000 rounds of two buffers, a collection every 16 buffers"
 GPU.gc_threshold = 16 * one

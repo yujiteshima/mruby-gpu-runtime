@@ -181,6 +181,9 @@ The runtime starts a full GC in two places, both when a buffer is created:
 - **Large arrays.** When a new buffer is larger than a quarter of the threshold, the threshold counts as four times that buffer for this creation, and at most as half the heap. So at most one creation in four starts a GC, however large the arrays are. Without this, arrays larger than half the threshold (62 MiB on the Pi, a 4096x4096 float32 image) would start a full GC at every creation.
 - **The batch.** A buffer that a recorded dispatch still uses is not freed when the GC collects it, but after the batch has run. After a failed allocation, the runtime therefore runs the batch if any such buffer waits. After an early GC, it runs the batch only when the buffers that wait hold a threshold's worth: the temporaries of the expression being evaluated are usually among them, and running the batch for those few would cut every batch short. What still waits is freed at the next sync point. `GPU.profile` shows a batch run for this reason as a wait with the reason `:memory`. It is one more early sync point, like a full batch. The profile does not show the host time of the GC itself.
 - **What the GC frees** is what nothing reaches, as always. In a gem's C code, the objects made since the function was called are in mruby's GC arena, the arguments and `self` are on the VM stack, and a buffer that is not wrapped yet is not a GC object. So `gpu_rt_buffer_create` frees nothing that its caller still uses, as long as the caller keeps the object of each buffer reachable, which `gpu_rt_buffer_get` already asks for. A gem that restores the GC arena itself must keep its buffers reachable some other way. The GC runs between two allocations, never during one.
+- **The stress switch.** With the environment variable `GPU_CORE_GC_STRESS=1`, a full GC also runs before every creation of a buffer, in both forms. A gem, or a binding for Spinel, that leaves the object of a buffer in use unreachable then frees that buffer at once, and its tests fail every time instead of once in many runs.
+  - These GCs are not counted in `GPU.memory[:gc_runs]`. But they free buffers sooner, so the counts of the runtime's GCs and of the pool are not what they are without the switch.
+  - The variable is read when the device starts. CI runs this gem's tests once with it.
 - **`GC.disable`** also stops the GCs that the runtime starts, and so does a block of `ObjectSpace.each_object` while it runs. No GC is counted then. A failed allocation still runs the batch if freed buffers wait for it, is tried once more, and then raises.
 - **The cost** is one full GC for each threshold's worth of new buffers, or one for every four buffers when they are large. In the loop above that is one GC in about 8 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
 
@@ -420,7 +423,7 @@ The two bindings give the same answers because the core decides everything but t
 
 For the binding of another gem, `gpu_runtime.rb` lists the rules. The one that matters most: an object whose buffer handle is passed to a core function is held in a local, in `self` or in an argument until the call returns. The core may start a GC inside the call, and the GC must not free a buffer that the call is using.
 
-[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, and the collect hook. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`). The program that uses only what both forms have runs under mruby too, and must print the same bytes.
+[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, and the collect hook. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`), and once more with [the stress switch](#memory-and-the-gc). The program that uses only what both forms have runs under mruby too, and must print the same bytes.
 
 ## Build and test
 
@@ -442,6 +445,8 @@ end
 cd /path/to/mruby && MRUBY_CONFIG=build_config.rb rake
 ./build/host/bin/mruby /path/to/mruby-gpu-runtime/test/runtime_test.rb   # ALL TESTS PASSED
 ```
+
+To run the tests with a GC before every creation of a buffer, as CI does once, set `GPU_CORE_GC_STRESS=1` ([Memory and the GC](#memory-and-the-gc)). The script then says that it does not test the counts of the runtime's GCs.
 
 `test/capi` gives the test script a way to call the C API. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader` with glslang 16.6.0 (see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)). The CI makes these headers again, fails if they differ from the commit, and runs `spirv-val` on them; see [docs/ci-template.md](docs/ci-template.md).
 

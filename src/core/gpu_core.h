@@ -39,7 +39,7 @@ extern "C" {
  * gpu_core_api_version() when it starts, so a stale copy is an error at
  * once and not a crash later. The rules are those of GPU_RT_API_VERSION. */
 #define GPU_CORE_API_VERSION_MAJOR 0
-#define GPU_CORE_API_VERSION_MINOR 1
+#define GPU_CORE_API_VERSION_MINOR 2   /* 0.2: GPU_CORE_MEMORY_GC_STRESS */
 #define GPU_CORE_API_VERSION \
   ((GPU_CORE_API_VERSION_MAJOR << 16) | GPU_CORE_API_VERSION_MINOR)
 
@@ -341,6 +341,8 @@ typedef enum gpu_core_memory_stat {
   GPU_CORE_MEMORY_POOL_LIMIT,      /* the most the pool keeps; 0: no pool */
   GPU_CORE_MEMORY_POOL_HITS,       /* buffers taken from the pool */
   GPU_CORE_MEMORY_POOL_MISSES,     /* buffers the device created */
+  GPU_CORE_MEMORY_GC_STRESS,       /* 1: GPU_CORE_GC_STRESS turned the stress switch on when the
+                                    * core started, and it collects before every creation too */
   GPU_CORE_MEMORY_STAT_COUNT
 } gpu_core_memory_stat;
 

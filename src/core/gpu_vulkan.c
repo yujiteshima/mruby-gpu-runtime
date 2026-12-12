@@ -573,6 +573,7 @@ long gpu_sync_buffer(GpuBuffer *buf) {
  * and anything else fails. */
 
 #define GPU_DEVICE_ENV "MRUBY_GPU_DEVICE"
+#define GPU_GC_STRESS_ENV "GPU_CORE_GC_STRESS"   /* read in gpu_init */
 
 static long instance_ensure(void) {
   if (g_ctx.instance_ready) return 0;
@@ -1078,6 +1079,9 @@ long gpu_init(void) {
   g_ctx.mem_bytes = g_ctx.mem_peak = g_ctx.mem_gc_base = 0;
   g_ctx.mem_buffers = 0;
   g_ctx.gc_runs = g_ctx.gc_retries = 0;
+  /* The stress switch (gpu_buffer.c, "Memory and the GC"). */
+  const char *stress = getenv(GPU_GC_STRESS_ENV);
+  g_ctx.gc_stress = stress && stress[0] != '\0' && strcmp(stress, "0") != 0;
   g_ctx.mem_heap = mem_heap;
   gpu_pool_init(&g_ctx.pool, g_ctx.device);
   gpu_memory_configure();

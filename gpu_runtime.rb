@@ -73,9 +73,10 @@ module GPU
     ffi_const :GPU_CORE_MEMORY_POOL_LIMIT,   10
     ffi_const :GPU_CORE_MEMORY_POOL_HITS,    11
     ffi_const :GPU_CORE_MEMORY_POOL_MISSES,  12
+    ffi_const :GPU_CORE_MEMORY_GC_STRESS,    13
 
     # The version of gpu_core.h that this file was written against.
-    ffi_const :GPU_CORE_API_VERSION, 1    # (0 << 16) | 1
+    ffi_const :GPU_CORE_API_VERSION, 2    # (0 << 16) | 2
     ffi_func :gpu_core_api_version, [], :long
 
     # Errors

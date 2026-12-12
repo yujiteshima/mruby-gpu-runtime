@@ -26,7 +26,7 @@ Three more jobs run once, not per suite:
 - `Build the core alone` compiles the gem's core (`CORE_SOURCES`) with gcc and with clang, with `-Wall -Werror` and no mruby include path, and links it by itself (`CORE_LIBRARIES`).
 - `spin test` builds Spinel at a pinned commit (`SPINEL_COMMIT`) and runs the programs of the gem's binding for Spinel (`SPIN_TEST_DIR`) on lavapipe, x64 and arm64.
 
-The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fails unless they print what `spin test` expects of Spinel.
+The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fails unless they print what `spin test` expects of Spinel. With `GC_STRESS`, the gem's own suite and `spin test` run once more with a GC before every creation of a buffer.
 
 ## How to copy it
 
@@ -49,6 +49,7 @@ The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fail
    | `SPIN_TEST_DIR` | the spin application whose `test/*.rb` programs `spin test` runs | `test/spinel` |
    | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `4aba5e87…a916` |
    | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb` |
+   | `GC_STRESS` | whether your own suite and `spin test` run once more with `GPU_CORE_GC_STRESS=1` | `'true'` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
 3. Nothing else needs to change. The matrix of mruby versions and runners is in the `test` job, if you need a different one.
@@ -64,6 +65,8 @@ To show the test counts in the job summary, also print a line that starts with `
 A test script can leave tests out and still print `ALL TESTS PASSED`. `test/runtime_test.rb` does this for the C API tests in a build without `test/capi`, and prints a line that starts with `SKIP`. With `FAIL_ON_SKIP: 'true'`, the gem's own suite fails when the output has such a line, so the CI cannot pass without those tests.
 
 Set it to `'false'` if your script skips tests on purpose on lavapipe, for example a test that needs a limit lavapipe does not have. The `DOWNSTREAM` suites never check for `SKIP` lines, because their scripts belong to other gems.
+
+With `'true'`, the first `spin test` also fails when a program skips itself (exit status 77). Only the run with `GPU_CORE_GC_STRESS=1` may skip one; see `GC_STRESS`.
 
 ### `TEST_GEMS`
 
@@ -153,13 +156,27 @@ The `spin test` job, on `ubuntu-24.04` and `ubuntu-24.04-arm`:
 
 1. installs the toolchain, the Vulkan loader's development files and lavapipe
 2. restores Spinel from the cache, keyed by `SPINEL_COMMIT`, the OS and the architecture. On a miss it clones `https://github.com/matz/spinel` at that commit, runs `make deps && make && make install` with Ruby 3.4 (building Spinel needs Prism, which Ubuntu's Ruby 3.2 lacks), and caches the installed tree. The installed tree, not the build tree's `bin/` and `lib/`: the compiler also reads `builtins/` and `packages/`
-3. runs `spin test` in `SPIN_TEST_DIR`, with `XDG_CACHE_HOME` in the runner's temporary directory, and fails if a program fails
+3. runs `spin test` in `SPIN_TEST_DIR`, with `XDG_CACHE_HOME` in the runner's temporary directory, and fails if a program fails, or skips itself while `FAIL_ON_SKIP` is `'true'`
+4. with `GC_STRESS`, runs `spin test` once more with `GPU_CORE_GC_STRESS=1`. It builds nothing again, and runs every program
 
 `TWIN_TESTS` lists the programs that use only what both forms have. The `Test` job of the gem's own suite runs each with the mruby it has built, and compares the output with the same `.expected`. A program that prints anything else under mruby fails the job, so the two bindings cannot drift apart unnoticed.
 
 A gem without a binding for Spinel sets `SPIN_TEST_DIR: ''` and `TWIN_TESTS: ''`, which skips the steps.
 
 Move `SPINEL_COMMIT` in a pull request of its own: the first run after a move builds Spinel (6.5 minutes on these runners, on 2026-12-13), and later runs restore it from the cache.
+
+### `GC_STRESS`
+
+With `GPU_CORE_GC_STRESS=1` in the environment, the runtime's core runs the collect hook, a full GC, before every creation of a buffer (README.md, "Memory and the GC"). A binding that leaves the object of a buffer in use unreachable then frees it at once. Without the switch it frees it only when a GC happens to run inside the call. This is the check of the ownership rule in [docs/spinel.md](spinel.md), section 5.
+
+With `GC_STRESS: 'true'`:
+
+- the gem's own suite runs its test script a second time, with the variable, and fails as the first run does. The `DOWNSTREAM` suites do not run twice.
+- `spin test` runs a second time, with the variable.
+
+These GCs free buffers sooner, so a test that counts the core's GCs or the pool's hits cannot expect the same numbers. `test/runtime_test.rb` notices that a buffer nothing holds is freed at once, and then does not test those counts. A Spinel program asks the core (`GPU_CORE_MEMORY_GC_STRESS`) and skips itself with exit status 77, as `test/spinel/test/collect_test.rb` does.
+
+Set it to `'false'` when the gem's tests create no buffers.
 
 ### `DOWNSTREAM`
 
