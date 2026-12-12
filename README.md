@@ -196,6 +196,21 @@ Creating a device buffer and freeing one are calls into the kernel. A program th
 - A buffer that a recorded dispatch still uses goes to the pool after its batch has run.
 - `GPU.pool_limit = 0` turns the pool off: every buffer is then created by the device and given back to it, as before the pool.
 
+What it does for a frame of [Example 1](https://github.com/yujiteshima/mruby-gpu-examples) on a Raspberry Pi 5 (V3D, mruby 4.0.0), which makes 12 buffers, 4.3 MB together:
+
+| | Without the pool | With the pool |
+|---|---|---|
+| A frame, median of the wall time (five runs of 600 frames each, taking turns) | 31.7 ms | 29.2 ms |
+| A frame, mean of the wall time | 32.2 to 32.9 ms | 29.8 to 30.5 ms |
+| CPU time of a frame, mean (stack samples of 2000 frames) | 27.6 ms | 24.1 ms |
+| of which creating buffers, in the kernel | 2.9 ms | 0.04 ms |
+| of which collections, nearly all of it freeing buffers | 0.96 ms | 0.03 ms |
+| Frames with 32 to 44 ms more CPU time in a step that creates a buffer (three runs of 2000 frames) | 46 in each run, one frame in 43 | none |
+| Buffers that the device created, of 12,002 in 1000 frames | 12,002 | 357 |
+| The most device memory held | 131.7 MB | 131.7 MB |
+
+Without the pool, a GC freed some hundreds of buffers at once, each with a call into the kernel, and the frame in which that happened took about 40 ms longer. Most of those GCs were mruby's own: the runtime started 4 in 1000 frames. With the pool a GC only moves the buffers to the pool. The slowest frames of a run are not faster, though. They are blocked while the example writes its PNG file, with the usual CPU time: for up to 118 ms without the pool in these runs, and with it in bursts of 10 to 20 frames of 125 to 375 ms each, in four of the runs. Why the file blocks, and whether the bursts have to do with the pool, was not found.
+
 `GPU.memory` reports what the buffers hold and what the runtime did:
 
 ```ruby
