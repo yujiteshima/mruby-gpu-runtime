@@ -14,9 +14,16 @@
  *    opaque handles, so that Spinel's ffi_func can call every function a
  *    binding calls. gpu_core_dispatch() takes a struct: other cores call it,
  *    and Ruby does not.
+ *  - Sizes, limits and device indices are int64_t, so that none of them
+ *    narrows where long has 32 bits (64-bit Windows, 32-bit systems). Other
+ *    numbers (kinds, statuses, flags and small counts) are long.
  *  - There is one context for the process. It starts the first time a
  *    function needs the device.
- *  - Host memory comes from malloc. Running out of it is an error value.
+ *  - Host memory comes from malloc. Running out of it is an error value:
+ *    GPU_CORE_NO_MEMORY for a buffer or a pipeline handle, where the binding
+ *    for mruby has always raised NoMemoryError, and GPU_CORE_OUT_OF_MEMORY
+ *    where it has always raised GPU::OutOfMemoryError (listing the devices,
+ *    copying a shader).
  *  - Everything runs on one thread.
  *
  * The messages are the ones the gpu_rt_ API has always raised, so they name
@@ -74,6 +81,7 @@ typedef enum gpu_core_error_kind {
   GPU_CORE_RUNTIME,          /* RuntimeError */
   GPU_CORE_IO,               /* SystemCallError where the form has it, else RuntimeError */
   GPU_CORE_CAMERA,           /* GPU::Camera::Error */
+  GPU_CORE_NO_MEMORY,        /* NoMemoryError: no host memory for a buffer or a pipeline handle */
   GPU_CORE_KIND_COUNT
 } gpu_core_error_kind;
 
@@ -165,8 +173,8 @@ const char *gpu_core_backend(void);          /* "Vulkan" */
 long        gpu_core_device_api_major(void); /* the API version the device reports */
 long        gpu_core_device_api_minor(void);
 long        gpu_core_device_api_patch(void);
-long        gpu_core_max_workgroups(void);   /* the largest groups[0] of one dispatch */
-long        gpu_core_device_index(void);     /* which of gpu_core_devices() this is */
+int64_t     gpu_core_max_workgroups(void);   /* the largest groups[0] of one dispatch */
+int64_t     gpu_core_device_index(void);     /* which of gpu_core_devices() this is */
 long        gpu_core_device_type(void);      /* a GPU_CORE_DEVICE_TYPE_ value */
 long        gpu_core_has_feature(long feature);   /* 1 or 0; 0 for an unknown value */
 
@@ -174,10 +182,10 @@ long        gpu_core_has_feature(long feature);   /* 1 or 0; 0 for an unknown va
 const char *gpu_core_device_type_name(long type);
 
 /* What this device allows in one layout (gpu_rt_limits has their meaning). */
-long gpu_core_max_storage_buffers(void);
-long gpu_core_max_uniform_buffers(void);
-long gpu_core_max_push_constant_size(void);
-long gpu_core_max_uniform_buffer_size(void);
+int64_t gpu_core_max_storage_buffers(void);
+int64_t gpu_core_max_uniform_buffers(void);
+int64_t gpu_core_max_push_constant_size(void);
+int64_t gpu_core_max_uniform_buffer_size(void);
 
 /* ---- Choosing the device ----
  *
@@ -186,9 +194,9 @@ long gpu_core_max_uniform_buffer_size(void);
 
 /* List the devices of this machine, in index order: their number, or -1.
  * The list is kept until the next call, for the two functions after it. */
-long        gpu_core_devices(void);
-const char *gpu_core_devices_name(long index);   /* NULL past the end of the list */
-long        gpu_core_devices_type(long index);   /* a GPU_CORE_DEVICE_TYPE_ value */
+int64_t     gpu_core_devices(void);
+const char *gpu_core_devices_name(int64_t index);   /* NULL past the end of the list */
+long        gpu_core_devices_type(int64_t index);   /* a GPU_CORE_DEVICE_TYPE_ value */
 
 /* Choose the device the context starts on: `index` when `by_index` is not
  * 0, else `name` (equal ignoring case, or else contained in the device's
@@ -198,7 +206,7 @@ long        gpu_core_devices_type(long index);   /* a GPU_CORE_DEVICE_TYPE_ valu
  * stays; GPU_CORE_ERROR when the context has started on another device;
  * GPU_CORE_DEVICE when the default is a MRUBY_GPU_DEVICE that matches
  * nothing. */
-long gpu_core_device_choose(long by_index, long index, const char *name);
+long gpu_core_device_choose(long by_index, int64_t index, const char *name);
 
 /* ---- Buffers ----
  *
@@ -245,12 +253,12 @@ gpu_core_buffer *gpu_core_buffer_create(size_t size, uint32_t usage, long dtype,
 void gpu_core_buffer_release(gpu_core_buffer *buf);
 
 /* What the buffer was created with. None of these fails or waits. */
-size_t gpu_core_buffer_size(const gpu_core_buffer *buf);    /* bytes */
-long   gpu_core_buffer_dtype(const gpu_core_buffer *buf);
-long   gpu_core_buffer_ndim(const gpu_core_buffer *buf);    /* 1 .. GPU_CORE_MAX_DIMS */
-long   gpu_core_buffer_dim(const gpu_core_buffer *buf, long axis);   /* 0 past ndim */
-size_t gpu_core_buffer_count(const gpu_core_buffer *buf);   /* elements */
-long   gpu_core_buffer_usage(const gpu_core_buffer *buf);   /* GPU_CORE_BUFFER_ bits */
+size_t  gpu_core_buffer_size(const gpu_core_buffer *buf);    /* bytes */
+long    gpu_core_buffer_dtype(const gpu_core_buffer *buf);
+long    gpu_core_buffer_ndim(const gpu_core_buffer *buf);    /* 1 .. GPU_CORE_MAX_DIMS */
+int64_t gpu_core_buffer_dim(const gpu_core_buffer *buf, long axis);   /* 0 past ndim */
+size_t  gpu_core_buffer_count(const gpu_core_buffer *buf);   /* elements */
+long    gpu_core_buffer_usage(const gpu_core_buffer *buf);   /* GPU_CORE_BUFFER_ bits */
 
 /* One number a gem may keep with a buffer, 0 when it is created. The core
  * does not read it. */
@@ -346,23 +354,23 @@ typedef enum gpu_core_memory_stat {
   GPU_CORE_MEMORY_STAT_COUNT
 } gpu_core_memory_stat;
 
-/* One of the numbers above, at most LONG_MAX; -1 for an unknown stat. */
-long gpu_core_memory(long stat);
+/* One of the numbers above, at most INT64_MAX; -1 for an unknown stat. */
+int64_t gpu_core_memory(long stat);
 
 /* The growth of the buffers that starts a collection: `bytes`, 0 for never,
  * or a negative number for the default (an eighth of the heap, at most
  * 256 MiB). Does not start the context. */
-void gpu_core_set_gc_threshold(long bytes);
+void gpu_core_set_gc_threshold(int64_t bytes);
 
 /* The most device memory the buffers, the pool included, may hold; 0 for no
  * limit. Beyond it the core behaves as a device with no memory left.
  * Empties the pool. Does not start the context. */
-void gpu_core_set_memory_limit(long bytes);
+void gpu_core_set_memory_limit(int64_t bytes);
 
 /* The most device memory the pool keeps: `bytes`, 0 for no pool, or a
  * negative number for the default (the GC threshold). Does not start the
  * context. */
-void gpu_core_set_pool_limit(long bytes);
+void gpu_core_set_pool_limit(int64_t bytes);
 
 #ifdef __cplusplus
 }

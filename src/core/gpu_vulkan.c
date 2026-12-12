@@ -18,14 +18,44 @@
 
 GpuCtx g_ctx = {0};
 
-/* ---- The profiler's hooks (gpu_core_internal.h) ---- */
+/* ---- The profiler's hooks (gpu_core_internal.h) ----
+ *
+ * With none registered, the core calls hooks that do nothing. The binding sets
+ * gpu_profiling, and may set it with no hooks there (a state closed, another
+ * binding): a profile then records nothing, and the core calls nothing
+ * through NULL. Testing for NULL where the hooks are called instead would
+ * cost every dispatch a test, also with no profile running. */
 
-const gpu_core_profiler *gpu_profiler = NULL;
+static void no_batch_begin(VkCommandBuffer cmd) { (void)cmd; }
+static int  no_batch_full(void) { return 0; }
+static void no_dispatch(VkCommandBuffer cmd, uint32_t index, const char *label,
+                        uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                        uint64_t record_start) {
+  (void)cmd; (void)index; (void)label; (void)group_x; (void)group_y; (void)group_z;
+  (void)record_start;
+}
+static void no_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, int ok) {
+  (void)why; (void)start; (void)end; (void)ok;
+}
+static void no_transfer(VkDeviceSize bytes, uint64_t start, uint64_t end) {
+  (void)bytes; (void)start; (void)end;
+}
+static void no_shutdown(void) {}
+
+static const gpu_core_profiler no_profiler = {
+  no_batch_begin, no_batch_full, no_dispatch, no_batch_done, no_transfer, no_shutdown,
+};
+
+const gpu_core_profiler *gpu_profiler = &no_profiler;
 int gpu_profiling = 0;
 
 void gpu_core_set_profiler(const gpu_core_profiler *profiler) {
+  if (!profiler || !profiler->batch_begin || !profiler->batch_full || !profiler->dispatch ||
+      !profiler->batch_done || !profiler->transfer || !profiler->shutdown) {
+    profiler = &no_profiler;
+    gpu_profiling = 0;
+  }
   gpu_profiler = profiler;
-  if (!profiler) gpu_profiling = 0;
 }
 
 /* macOS counts CLOCK_MONOTONIC in whole microseconds, and its
@@ -758,7 +788,7 @@ static long default_device(GpuDeviceEntry *entries, uint32_t count, uint32_t *ch
   return 0;
 }
 
-long gpu_device_choose(int by_index, long index, const char *name) {
+long gpu_device_choose(int by_index, int64_t index, const char *name) {
   uint32_t count = 0;
   GpuDeviceEntry *entries = gpu_devices_list(&count);
   if (!entries) return -1;
@@ -767,8 +797,8 @@ long gpu_device_choose(int by_index, long index, const char *name) {
 
   if (by_index) {
     if (index < 0 || (uint64_t)index >= count) {
-      snprintf(what, sizeof(what), "GPU.device = %ld: no Vulkan device has this index.",
-               index);
+      snprintf(what, sizeof(what), "GPU.device = %lld: no Vulkan device has this index.",
+               (long long)index);
       return fail_with_devices(GPU_CORE_ARGUMENT, what, entries, count);
     }
     chosen = (uint32_t)index;
@@ -1126,7 +1156,7 @@ void gpu_shutdown(void) {
   bury_graveyard(1);
   gpu_memory_pool_clear();
   gpu_pipelines_shutdown();
-  if (gpu_profiler) gpu_profiler->shutdown();
+  gpu_profiler->shutdown();
   free(g_ctx.graveyard);
   g_ctx.graveyard = NULL;
   g_ctx.graveyard_cap = 0;

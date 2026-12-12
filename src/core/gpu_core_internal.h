@@ -232,7 +232,7 @@ GpuDeviceEntry *gpu_devices_list(uint32_t *count);
 const char *gpu_device_type_name(VkPhysicalDeviceType type);
 
 /* gpu_core_device_choose. */
-long gpu_device_choose(int by_index, long index, const char *name);
+long gpu_device_choose(int by_index, int64_t index, const char *name);
 
 /* Tear everything down. Whatever is still recorded is dropped, not run.
  * Called from the gem's final, after the gems that depend on this one have
@@ -353,11 +353,10 @@ void gpu_pipelines_shutdown(void);
  * profiler belongs to the binding for mruby (src/gpu_profile.c) until it is
  * split (docs/spinel.md, step 7), so the core reaches it through these
  * hooks, which the binding registers with gpu_core_set_profiler(). The core
- * calls them only while gpu_profiling is set, and gpu_profiling is set only
- * while hooks are registered: with no profile running the profiler costs a
- * test of that int at each place below, no clock is read, nothing is
- * allocated and no Vulkan command is added. A core with no hooks (the
- * binding for Spinel) has no profiler. */
+ * calls them only while gpu_profiling is set: with no profile running the
+ * profiler costs a test of that int at each place below, no clock is read,
+ * nothing is allocated and no Vulkan command is added. A core with no hooks
+ * (the binding for Spinel) has no profiler. */
 typedef struct gpu_core_profiler {
   /* A batch starts recording into `cmd`: reset the queries and write the
    * first timestamp. */
@@ -387,10 +386,13 @@ typedef struct gpu_core_profiler {
   void (*shutdown)(void);
 } gpu_core_profiler;
 
-/* Register the hooks, or none with NULL (which also clears gpu_profiling). */
+/* Register the hooks, or none with NULL. None also clears gpu_profiling, and
+ * so does a table with a hook missing, which counts as none. */
 void gpu_core_set_profiler(const gpu_core_profiler *profiler);
 
-extern const gpu_core_profiler *gpu_profiler;   /* the hooks, or NULL */
+/* The hooks registered, or with none, hooks that do nothing: never NULL, so
+ * the core never calls through NULL, whatever gpu_profiling says. */
+extern const gpu_core_profiler *gpu_profiler;
 extern int gpu_profiling;                       /* a profile runs; set by the profiler */
 
 /* Timestamp queries in the profiler's pool: one at the start of a batch and

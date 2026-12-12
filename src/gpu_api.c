@@ -79,6 +79,7 @@ static gpu_rt_error_kind rt_kind(long kind) {
   switch (kind) {
     case GPU_CORE_DEVICE:        return GPU_RT_ERROR_DEVICE;
     case GPU_CORE_OUT_OF_MEMORY: return GPU_RT_ERROR_OUT_OF_MEMORY;
+    case GPU_CORE_NO_MEMORY:     return GPU_RT_ERROR_OUT_OF_MEMORY;
     case GPU_CORE_UNSUPPORTED:   return GPU_RT_ERROR_UNSUPPORTED;
     case GPU_CORE_COMPILE:       return GPU_RT_ERROR_COMPILE;
     case GPU_CORE_SHAPE:         return GPU_RT_ERROR_SHAPE;
@@ -101,7 +102,11 @@ static struct RClass *camera_error(mrb_state *mrb) {
 
 void gpu_mrb_raise_last(mrb_state *mrb) {
   const long kind = gpu_core_last_error_kind();
-  const char *msg = gpu_core_last_error_message();
+  /* A copy, taken before anything is allocated: making the exception may run
+   * the GC, and a finalizer that calls the core may record a failure of its
+   * own over this one. */
+  char msg[GPU_CORE_MESSAGE_SIZE];
+  snprintf(msg, sizeof(msg), "%s", gpu_core_last_error_message());
   struct RClass *c = NULL;
   switch (kind) {
     case GPU_CORE_ARGUMENT: c = E_ARGUMENT_ERROR; break;
@@ -110,6 +115,12 @@ void gpu_mrb_raise_last(mrb_state *mrb) {
     case GPU_CORE_INDEX:    c = E_INDEX_ERROR;    break;
     case GPU_CORE_RUNTIME:  c = E_RUNTIME_ERROR;  break;
     case GPU_CORE_CAMERA:   c = camera_error(mrb); break;
+    case GPU_CORE_NO_MEMORY:
+      /* What mrb_malloc raises: the NoMemoryError that mruby made when the
+       * state opened, so that raising it needs no memory. */
+      if (mrb->nomem_err) mrb_exc_raise(mrb, mrb_obj_value(mrb->nomem_err));
+      c = gpu_rt_error_class(mrb, GPU_RT_ERROR_OUT_OF_MEMORY);
+      break;
     case GPU_CORE_IO:
       /* SystemCallError with the errno of the failure, as mrb_sys_fail raises
        * it, or RuntimeError without mruby-errno. */
@@ -293,10 +304,13 @@ gpu_rt_pipeline *gpu_rt_pipeline_create(mrb_state *mrb, gpu_rt_context *ctx,
 
   /* A description the device does not take raises even with error_out, which
    * then stays as it was: it is a bug in the caller, not a pipeline that
-   * failed. The record's operation and reason are static strings, so the
-   * caller may keep them. */
+   * failed. So does a host with no memory for the handle (NoMemoryError, as
+   * mrb_malloc raised it). The record's operation and reason are static
+   * strings, so the caller may keep them. */
   const long kind = gpu_core_last_error_kind();
-  if (!error_out || kind == GPU_CORE_ARGUMENT) gpu_mrb_raise_last(mrb);
+  if (!error_out || kind == GPU_CORE_ARGUMENT || kind == GPU_CORE_NO_MEMORY) {
+    gpu_mrb_raise_last(mrb);
+  }
   memset(error_out, 0, sizeof(*error_out));
   error_out->operation = gpu_core_last_error_operation();
   error_out->reason = gpu_core_last_error_reason();
