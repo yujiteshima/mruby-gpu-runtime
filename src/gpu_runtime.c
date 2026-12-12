@@ -157,6 +157,103 @@ static mrb_value gpu_s_set_sync_mode(mrb_state *mrb, mrb_value self) {
   return mrb_symbol_value(mode);
 }
 
+/* ---- Buffer memory (gpu_buffer.c, "Memory and the GC") ---- */
+
+static mrb_value bytes_value(mrb_state *mrb, VkDeviceSize n) {
+  return mrb_int_value(mrb, n > (VkDeviceSize)MRB_INT_MAX ? MRB_INT_MAX : (mrb_int)n);
+}
+
+/* GPU.memory -> { bytes:, buffers:, peak_bytes:, heap_bytes:, gc_threshold:,
+ *                 gc_runs:, gc_retries:, limit: }
+ *
+ * What the buffers of every GPU gem hold on the device, and what the runtime
+ * did about it:
+ *
+ *   bytes         device memory the buffers hold now, including buffers that
+ *                 are freed but wait for the batch that uses them
+ *   buffers       how many buffers that is
+ *   peak_bytes    the most `bytes` has been
+ *   heap_bytes    the heap buffers come from: its size, or its budget if the
+ *                 device reports a smaller one
+ *   gc_threshold  the runtime starts a GC before `bytes` grows by more than
+ *                 this; 0 when it never does
+ *   gc_runs       GCs the runtime has started
+ *   gc_retries    of those, the ones after an allocation failed
+ *   limit         GPU.memory_limit, or nil
+ *
+ * Starts the device, like GPU.info. */
+static mrb_value gpu_s_memory(mrb_state *mrb, mrb_value self) {
+  gpu_ensure_initialized(mrb);
+  mrb_value h = mrb_hash_new(mrb);
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "bytes")),
+               bytes_value(mrb, g_ctx.mem_bytes));
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "buffers")),
+               mrb_int_value(mrb, (mrb_int)g_ctx.mem_buffers));
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "peak_bytes")),
+               bytes_value(mrb, g_ctx.mem_peak));
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "heap_bytes")),
+               bytes_value(mrb, g_ctx.mem_heap));
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "gc_threshold")),
+               bytes_value(mrb, g_ctx.mem_gc_step));
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "gc_runs")),
+               mrb_int_value(mrb, (mrb_int)g_ctx.gc_runs));
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "gc_retries")),
+               mrb_int_value(mrb, (mrb_int)g_ctx.gc_retries));
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "limit")),
+               g_ctx.mem_limit ? bytes_value(mrb, g_ctx.mem_limit) : mrb_nil_value());
+  return h;
+}
+
+/* The argument of GPU.gc_threshold= and GPU.memory_limit=: nil, or a number
+ * of bytes that is not negative. Returns 0 for nil. */
+static int bytes_arg(mrb_state *mrb, const char *name, VkDeviceSize *out) {
+  mrb_value v;
+  mrb_get_args(mrb, "o", &v);
+  *out = 0;
+  if (mrb_nil_p(v)) return 0;
+  if (!mrb_integer_p(v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "%s takes a number of bytes (Integer) or nil, got %s",
+               name, mrb_obj_classname(mrb, v));
+  }
+  if (mrb_integer(v) < 0) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%s takes a number of bytes, and %v is negative", name, v);
+  }
+  *out = (VkDeviceSize)mrb_integer(v);
+  return 1;
+}
+
+/* GPU.gc_threshold = bytes | nil
+ *
+ * How much the memory of the buffers may grow before the runtime starts a
+ * GC. 0 turns that off: the runtime then starts a GC only when an allocation
+ * fails. nil is the default again, an eighth of the heap and at most 256 MiB.
+ * Does not start the device. */
+static mrb_value gpu_s_set_gc_threshold(mrb_state *mrb, mrb_value self) {
+  VkDeviceSize bytes;
+  g_ctx.gc_threshold_set = bytes_arg(mrb, "GPU.gc_threshold=", &bytes);
+  g_ctx.gc_threshold = bytes;
+  if (g_ctx.initialized) gpu_memory_configure();
+  return mrb_get_arg1(mrb);
+}
+
+/* GPU.memory_limit = bytes | nil
+ *
+ * The most device memory the buffers may hold. A buffer that would take them
+ * past it is refused as if the device had no memory left: the runtime runs
+ * the GC, tries again, and raises GPU::OutOfMemoryError if the buffer still
+ * does not fit. For tests, and for running a program on a large machine
+ * within the memory of a small one. nil, the default, is no limit. Buffers
+ * that exist stay, also when they hold more than the new limit. Does not
+ * start the device. */
+static mrb_value gpu_s_set_memory_limit(mrb_state *mrb, mrb_value self) {
+  VkDeviceSize bytes;
+  if (bytes_arg(mrb, "GPU.memory_limit=", &bytes) && bytes == 0) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "GPU.memory_limit= takes a number of bytes above 0, or nil");
+  }
+  g_ctx.mem_limit = bytes;
+  return mrb_get_arg1(mrb);
+}
+
 void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
   struct RClass *gpu = mrb_define_module(mrb, "GPU");
   mrb_define_module_function(mrb, gpu, "device_name", gpu_s_device_name, MRB_ARGS_NONE());
@@ -167,6 +264,9 @@ void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, gpu, "sync_mode=",  gpu_s_set_sync_mode, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, gpu, "devices",     gpu_s_devices,     MRB_ARGS_NONE());
   mrb_define_module_function(mrb, gpu, "device=",     gpu_s_set_device,  MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "memory",        gpu_s_memory,           MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, gpu, "gc_threshold=", gpu_s_set_gc_threshold, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, gpu, "memory_limit=", gpu_s_set_memory_limit, MRB_ARGS_REQ(1));
   gpu_profile_define(mrb, gpu);   /* GPU.profile, GPU.profiling?, GPU::Profile */
 
   /* The exception classes of every GPU gem (gpu_runtime.h, "Errors"). Defined

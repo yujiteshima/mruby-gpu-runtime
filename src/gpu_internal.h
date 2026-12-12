@@ -43,6 +43,7 @@ typedef struct gpu_rt_buffer {
   uint32_t shape[GPU_RT_MAX_DIMS];  /* extents; 0 past ndim */
   size_t count;        /* elements: the product of the extents, size / element size */
   uint64_t profile_mapped;  /* host ns when a GPU.profile block mapped it; 0 = not */
+  VkDeviceSize allocated;   /* bytes of device memory asked for: what GPU.memory counts */
 } GpuBuffer;
 
 /* The data type of every Ruby object that owns a GpuBuffer (GPU::NArray and
@@ -144,6 +145,19 @@ typedef struct {
   float    timestamp_period;     /* nanoseconds per timestamp tick (for the profiler) */
   uint32_t timestamp_valid_bits; /* of the compute queue family; 0 = no timestamps */
   uint32_t subgroup_size;        /* 0 when subgroups are not usable in compute shaders */
+
+  /* ---- Buffer memory and the GC (see "Memory and the GC" in gpu_buffer.c) ---- */
+  VkDeviceSize mem_bytes;        /* device memory the buffers hold, the graveyard's included */
+  VkDeviceSize mem_peak;         /* the most mem_bytes has been */
+  uint32_t     mem_buffers;      /* buffers that hold it */
+  VkDeviceSize mem_heap;         /* the heap buffers come from: its size, or its budget if smaller */
+  VkDeviceSize mem_gc_step;      /* mem_bytes may grow by this much before the runtime starts a GC */
+  VkDeviceSize mem_gc_base;      /* the least mem_bytes has been since the last GC the runtime started */
+  uint32_t     gc_runs;          /* GCs the runtime started */
+  uint32_t     gc_retries;       /* of those, after an allocation failed */
+  int          gc_threshold_set; /* GPU.gc_threshold= named a step, and it wins over the default */
+  VkDeviceSize gc_threshold;     /* that step, when gc_threshold_set; 0 = never start a GC early */
+  VkDeviceSize mem_limit;        /* GPU.memory_limit=; 0 = none */
 } GpuCtx;
 
 extern GpuCtx g_ctx;
@@ -241,6 +255,7 @@ typedef enum {
   GPU_FLUSH_SYNC_MODE,       /* GPU.sync_mode = :eager was set */
   GPU_FLUSH_PROFILE,         /* a GPU.profile block starts or ends */
   GPU_FLUSH_QUERIES,         /* the profiler's timestamp queries are used up */
+  GPU_FLUSH_MEMORY,          /* a GC the runtime started freed buffers that the batch uses */
   GPU_FLUSH_REASON_COUNT
 } GpuFlushReason;
 
@@ -271,6 +286,14 @@ void gpu_sync_buffer(mrb_state *mrb, GpuBuffer *buf);
  * Raises on failure. */
 GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t usage);
 void       destroy_buffer(mrb_state *mrb, GpuBuffer *buf);  /* GC finalizer + gpu_rt_buffer_release */
+
+/* Give a buffer's memory back to the device and free the struct, now. The
+ * caller knows that no recorded dispatch uses it. */
+void       gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf);
+
+/* The step of the early GC that follows from mem_heap and GPU.gc_threshold=.
+ * Called when either changes. */
+void       gpu_memory_configure(void);
 mrb_value  wrap_buffer(mrb_state *mrb, struct RClass *klass, GpuBuffer *buf);
 void      *map_buffer(mrb_state *mrb, GpuBuffer *buf);
 void       unmap_buffer(GpuBuffer *buf);

@@ -515,7 +515,7 @@ static mrb_value gpu_s_profiling(mrb_state *mrb, mrb_value self) {
 
 static const char *const reason_names[GPU_FLUSH_REASON_COUNT] = {
   "sync", "buffer", "descriptor_sets", "push_constants", "eager", "sync_mode", "profile",
-  "timestamp_queries"
+  "timestamp_queries", "memory"
 };
 
 static const char *reason_name(GpuFlushReason r) {

@@ -275,7 +275,16 @@ typedef struct gpu_rt_buffer_desc {
  *
  * The caller owns the returned buffer until it passes it to
  * gpu_rt_buffer_wrap() or gpu_rt_buffer_release(). Do one of them before
- * anything else that can raise. */
+ * anything else that can raise.
+ *
+ * This may run a full GC, and then the recorded dispatches: when the buffers
+ * have grown by a threshold, and when the device has no memory for this one,
+ * which is then tried once more before the error is raised (README.md,
+ * "Memory and the GC"). The GC frees only what nothing reaches. Objects the
+ * calling C function has made are in mruby's GC arena, and a buffer that is
+ * not wrapped yet is not the GC's, so nothing the caller still uses is
+ * freed, as long as the object of every buffer it uses is reachable (see
+ * gpu_rt_buffer_get()). */
 gpu_rt_buffer *gpu_rt_buffer_create(mrb_state *mrb, gpu_rt_context *ctx,
                                     const gpu_rt_buffer_desc *desc);
 

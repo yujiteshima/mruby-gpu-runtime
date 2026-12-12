@@ -528,10 +528,7 @@ void dispatch_pipeline(
  * referenced them. Only called once no work is pending. */
 static void bury_graveyard(mrb_state *mrb) {
   for (size_t i = 0; i < g_ctx.graveyard_len; i++) {
-    GpuBuffer *b = g_ctx.graveyard[i];
-    vkDestroyBuffer(g_ctx.device, b->buffer, NULL);
-    vkFreeMemory(g_ctx.device, b->memory, NULL);
-    mrb_free(mrb, b);
+    gpu_buffer_free_now(mrb, g_ctx.graveyard[i]);
   }
   g_ctx.graveyard_len = 0;
 }
@@ -949,6 +946,44 @@ void gpu_init(mrb_state *mrb) {
   features[GPU_RT_FEATURE_STORAGE_8BIT] = have_8bit;
   features[GPU_RT_FEATURE_MEMORY_BUDGET] = have_budget;
 
+  /* The heap that buffers come from, for the early GC (gpu_buffer.c, "Memory
+   * and the GC"): the heap of the first memory type a buffer can use, which
+   * is the one gpu_buffer_create_bytes picks unless a buffer's requirements
+   * rule it out. Where the device reports a budget (VK_EXT_memory_budget),
+   * and it is smaller than the heap, the budget counts: it is what this
+   * process can expect to get. It is read once, here. */
+  VkDeviceSize mem_heap = 0;
+  {
+    VkPhysicalDeviceMemoryProperties2 mem2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2
+    };
+#ifdef VK_EXT_memory_budget
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT
+    };
+    if (have_budget) mem2.pNext = &budget;
+#endif
+    if (dev_props.apiVersion >= VK_API_VERSION_1_1) {
+      vkGetPhysicalDeviceMemoryProperties2(g_ctx.physical_device, &mem2);
+    } else {
+      vkGetPhysicalDeviceMemoryProperties(g_ctx.physical_device, &mem2.memoryProperties);
+    }
+    const VkPhysicalDeviceMemoryProperties *mp = &mem2.memoryProperties;
+    const VkMemoryPropertyFlags want =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+      if ((mp->memoryTypes[i].propertyFlags & want) != want) continue;
+      uint32_t heap = mp->memoryTypes[i].heapIndex;
+      mem_heap = mp->memoryHeaps[heap].size;
+#ifdef VK_EXT_memory_budget
+      if (have_budget && budget.heapBudget[heap] > 0 && budget.heapBudget[heap] < mem_heap) {
+        mem_heap = budget.heapBudget[heap];
+      }
+#endif
+      break;
+    }
+  }
+
   /* From here a failure leaves a device or its objects behind. */
   g_ctx.init_failed = 1;   /* cleared only on the success path at the end */
 
@@ -1033,6 +1068,12 @@ void gpu_init(mrb_state *mrb) {
   gpu_check(mrb, create_desc_pool(g_ctx.pool_storage, g_ctx.pool_uniform, &g_ctx.desc_pool),
             "vkCreateDescriptorPool");
 
+  g_ctx.mem_bytes = g_ctx.mem_peak = g_ctx.mem_gc_base = 0;
+  g_ctx.mem_buffers = 0;
+  g_ctx.gc_runs = g_ctx.gc_retries = 0;
+  g_ctx.mem_heap = mem_heap;
+  gpu_memory_configure();
+
   g_ctx.initialized = 1;
   g_ctx.init_failed = 0;
 }
@@ -1048,6 +1089,8 @@ void gpu_ensure_initialized(mrb_state *mrb) {
 void gpu_shutdown(mrb_state *mrb) {
   /* A choice belongs to the mruby that made it, not to the next one. */
   g_ctx.choice_set = 0;
+  g_ctx.gc_threshold_set = 0;
+  g_ctx.mem_limit = 0;
   if (!g_ctx.initialized) {
     /* GPU.devices or GPU.device= made the instance, and nothing started the
      * device. After a failed start the instance may still carry a device,

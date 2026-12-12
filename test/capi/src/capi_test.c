@@ -176,6 +176,44 @@ static mrb_value buf_s_create_and_release(mrb_state *mrb, mrb_value self) {
   return mrb_true_value();
 }
 
+/* Buffer.pair(n, wrap_first) -> [a, b], two buffers of n floats made in one
+ * call. `a` holds 0, 1, 2, ... before `b` is created, and is checked after:
+ * a GC that the runtime starts while it creates `b` must leave `a` alone.
+ * With `wrap_first`, `a` is a Ruby object by then that only this function
+ * knows (the GC arena keeps it); without, it is not wrapped yet. */
+static mrb_value buf_s_pair(mrb_state *mrb, mrb_value self) {
+  mrb_int n;
+  mrb_bool wrap_first;
+  mrb_get_args(mrb, "ib", &n, &wrap_first);
+  gpu_rt_context *ctx = gpu_rt_context_get(mrb);
+  gpu_rt_buffer_desc desc = { .size = (size_t)n * sizeof(float), .usage = GPU_RT_BUFFER_STORAGE };
+
+  gpu_rt_buffer *a = gpu_rt_buffer_create(mrb, ctx, &desc);
+  mrb_value a_obj = mrb_nil_value();
+  if (wrap_first) a_obj = gpu_rt_buffer_wrap(mrb, mrb_class_ptr(self), a);
+  float *m = (float *)gpu_rt_buffer_map(mrb, a);
+  for (mrb_int i = 0; i < n; i++) m[i] = (float)i;
+  gpu_rt_buffer_unmap(mrb, a);
+
+  /* Nothing between the two creations can raise, so an `a` that is not
+   * wrapped is released by hand only if the second creation fails; the test
+   * does not make it fail. */
+  gpu_rt_buffer *b = gpu_rt_buffer_create(mrb, ctx, &desc);
+  if (!wrap_first) a_obj = gpu_rt_buffer_wrap(mrb, mrb_class_ptr(self), a);
+  mrb_value b_obj = gpu_rt_buffer_wrap(mrb, mrb_class_ptr(self), b);
+
+  m = (float *)gpu_rt_buffer_map(mrb, a);
+  mrb_bool intact = TRUE;
+  for (mrb_int i = 0; i < n; i++) if (m[i] != (float)i) intact = FALSE;
+  gpu_rt_buffer_unmap(mrb, a);
+  if (!intact) mrb_raise(mrb, E_RUNTIME_ERROR, "the first buffer changed while the second was created");
+
+  mrb_value pair = mrb_ary_new_capa(mrb, 2);
+  mrb_ary_push(mrb, pair, a_obj);
+  mrb_ary_push(mrb, pair, b_obj);
+  return pair;
+}
+
 static mrb_value buf_bytesize(mrb_state *mrb, mrb_value self) {
   return mrb_fixnum_value((mrb_int)gpu_rt_buffer_size(mrb, gpu_rt_buffer_get(mrb, self)));
 }
@@ -721,6 +759,7 @@ void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   mrb_define_class_method(mrb, buf, "floats", buf_s_floats, MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, buf, "with_usage", buf_s_with_usage, MRB_ARGS_REQ(2));
   mrb_define_class_method(mrb, buf, "create_and_release", buf_s_create_and_release, MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, buf, "pair", buf_s_pair, MRB_ARGS_REQ(2));
   mrb_define_method(mrb, buf, "bytesize", buf_bytesize, MRB_ARGS_NONE());
   mrb_define_method(mrb, buf, "write", buf_write, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, buf, "read", buf_read, MRB_ARGS_NONE());

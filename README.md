@@ -6,12 +6,13 @@
 
 ## Status
 
-The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buffers and their memory, the descriptor layouts, pipeline creation, and the deferred batch that records dispatches and submits them once. So do the `GPU` module functions about the device and the batch: `GPU.info`, `GPU.device_name`, `GPU.sync`, `GPU.pending` and `GPU.sync_mode`.
+The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buffers and their memory, the descriptor layouts, pipeline creation, and the deferred batch that records dispatches and submits them once. So do the `GPU` module functions about the device and the batch: `GPU.info`, `GPU.device_name`, `GPU.sync`, `GPU.pending`, `GPU.sync_mode` and `GPU.memory`.
 
 - The C API is `include/gpu_runtime.h`: opaque handles for the context, buffers and pipelines, and functions that start with `gpu_rt_`. It is at API version 0.1 and may still change; see [Writing a gem on the C API](#writing-a-gem-on-the-c-api).
 - A pipeline's layout is described by value: the number of storage buffers, the number of uniform buffers and the size of the push constants, up to what the device allows (`gpu_rt_context_limits`).
 - Pipelines are cached. The same SPIR-V with the same layout is compiled once, however many times it is asked for.
 - Each buffer has a `VkDeviceMemory` of its own; there is no memory pool yet.
+- The runtime starts mruby's GC when the buffers have grown by a threshold, and when the device has no memory for a buffer, so a loop that makes temporary arrays needs no `GC.start`; see [Memory and the GC](#memory-and-the-gc).
 - The device can be chosen, and `GPU.info[:features]` says what it can do; see [Devices and features](#devices-and-features).
 - `GPU.profile { ... }` shows where the time of a block goes, as a table and as a trace for Perfetto; see [Profiling](#profiling).
 
@@ -123,7 +124,7 @@ The four dispatches ran in one batch, and the host waited once, at `to_a`. On th
 What is recorded:
 
 - **A dispatch** is named by the label its gem gave `gpu_rt_dispatch` (`"scale"`, `"adds"`, `"kernel"`, ...), or else its pipeline's label.
-- **A wait** is the host ending a batch, submitting it and waiting for its fence. Its reason says why the batch ran then: `:sync` (`GPU.sync`, `gpu_rt_sync`), `:buffer` (a buffer the batch uses was mapped or synced, as by `to_a`), `:descriptor_sets` or `:push_constants` (the batch was full), `:eager` (`GPU.sync_mode = :eager`), `:sync_mode` (setting `:eager`) or `:profile` (the end of a block). There is also `:timestamp_queries`, for a batch with more dispatches than the profiler has queries, which the descriptor sets do not allow today. `gpu_us` is how long the GPU was busy with it, when there are timestamps.
+- **A wait** is the host ending a batch, submitting it and waiting for its fence. Its reason says why the batch ran then: `:sync` (`GPU.sync`, `gpu_rt_sync`), `:buffer` (a buffer the batch uses was mapped or synced, as by `to_a`), `:descriptor_sets` or `:push_constants` (the batch was full), `:eager` (`GPU.sync_mode = :eager`), `:sync_mode` (setting `:eager`), `:profile` (the end of a block) or `:memory` (a GC that the runtime started freed buffers that the batch uses; see [Memory and the GC](#memory-and-the-gc)). There is also `:timestamp_queries`, for a batch with more dispatches than the profiler has queries, which the descriptor sets do not allow today. `gpu_us` is how long the GPU was busy with it, when there are timestamps.
 - **A transfer** is one mapping of a buffer, from `gpu_rt_buffer_map` to `gpu_rt_buffer_unmap`. Every read and write of narray goes through one. Its bytes are the buffer's size, and its time starts after the wait the mapping may cause, which is a wait of its own.
 
 ### The trace
@@ -158,6 +159,54 @@ With no profile running, the runtime tests one flag at each place it would recor
 
 Timestamps may make the wait longer, but on the devices measured so far the difference is small next to the spread between runs. On a Raspberry Pi 5 with V3D (Mesa V3DV), six runs each of a 4M-element `(a * 2 + 1 - 3 + 4).head(8)`, on two days, waited 37.0 ms on average with timestamps and 36.0 ms without, while single runs ranged from 30 to 42 ms. On llvmpipe, three runs each waited about 8.5 ms (18%) longer with timestamps. To see what timestamps cost on a device, run the block several times with and without `timestamps: false`.
 
+## Memory and the GC
+
+A buffer's memory is freed when the GC collects the Ruby object that owns it. mruby's GC counts objects, not device memory: an array of a million floats is one small object to it. So it runs rarely, and buffers that nothing reaches any more pile up. The runtime therefore starts the GC itself, and a loop like this one needs no `GC.start`:
+
+```ruby
+a = GPU::SFloat.new(1 << 20).seq
+loop { (a * 2 + 1 - 3 + 4).head(8) }   # four temporaries of 4 MB in each round
+```
+
+On a Raspberry Pi 5 with 2 GB (V3D, a heap of 987 MiB), this loop used to raise `GPU::OutOfMemoryError` after 61 rounds. Now the buffers hold at most 128 MiB however long it runs.
+
+The runtime starts a full GC in two places, both when a buffer is created:
+
+1. **Early, by a threshold.** When the memory of the buffers would grow by more than the threshold, the GC runs first. The growth is counted from what the buffers held after the last GC that the runtime started, or from the least they have held since then. So the runtime does not need to know when mruby runs a GC of its own: the buffers which that GC frees lower the count. Unreachable buffers never hold much more than the threshold.
+2. **When an allocation fails.** When the device, or the host, has no memory for a buffer, the GC runs and the allocation is tried once more. `GPU::OutOfMemoryError` is raised only if that fails too. This covers what the threshold does not see: memory that other programs hold, and what a small buffer costs the device beyond its size.
+
+- **The threshold** is an eighth of the heap that buffers come from, and at most 256 MiB. The heap is the device's (`VkPhysicalDeviceMemoryProperties`), or its budget where the device has `VK_EXT_memory_budget` and reports a smaller one. The budget is read once, when the device starts. On the Raspberry Pi 5 above the threshold is 123 MiB, and on a Mac with 32 GB it is 256 MiB.
+- **The batch.** A buffer that a recorded dispatch still uses is not freed when the GC collects it, but after the batch has run. So after either GC, if such buffers wait, the runtime runs the batch. `GPU.profile` shows that as a wait with the reason `:memory`. It is one more early sync point, like a full batch.
+- **What the GC frees** is what nothing reaches, as always. In a gem's C code, the objects made since the function was called are in mruby's GC arena, the arguments and `self` are on the VM stack, and a buffer that is not wrapped yet is not a GC object. So `gpu_rt_buffer_create` frees nothing that its caller still uses, as long as the caller keeps the object of each buffer reachable, which `gpu_rt_buffer_get` already asks for. A gem that restores the GC arena itself must keep its buffers reachable some other way. The GC runs between two allocations, never during one.
+- **`GC.disable`** also stops the GCs that the runtime starts. A failed allocation then raises at once.
+- **The cost** is one full GC for each threshold's worth of new buffers. In the loop above that is one GC in 7.5 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
+
+`GPU.memory` reports what the buffers hold and what the runtime did:
+
+```ruby
+GPU.memory
+# => {bytes: 96474880, buffers: 23, peak_bytes: 134225920, heap_bytes: 1035454464,
+#     gc_threshold: 129431808, gc_runs: 266, gc_retries: 0, limit: nil}
+```
+
+| Key | |
+|---|---|
+| `:bytes` | Device memory the buffers hold now: the sizes the runtime asked the device for. It includes buffers that the GC has collected and that wait for their batch. |
+| `:buffers` | How many buffers that is. |
+| `:peak_bytes` | The most `:bytes` has been. |
+| `:heap_bytes` | The heap, or its budget, that the default threshold comes from. |
+| `:gc_threshold` | The threshold in bytes; 0 when the early GC is off. |
+| `:gc_runs` | GCs that the runtime has started. |
+| `:gc_retries` | Of those, the ones after an allocation failed. |
+| `:limit` | `GPU.memory_limit`, or `nil`. |
+
+| | |
+|---|---|
+| `GPU.gc_threshold = bytes` | Sets the threshold. `0` turns the early GC off, so the GC starts only when an allocation fails. `nil` is the default again. |
+| `GPU.memory_limit = bytes` | The most memory the buffers may hold. A buffer beyond it is refused as if the device had no memory left: the GC runs, the allocation is tried again, and `GPU::OutOfMemoryError` is raised if the buffer still does not fit. `nil`, the default, is no limit. |
+
+`GPU.memory` starts the device, like `GPU.info`. The two setters do not. `GPU.memory_limit` is how the tests reach the out-of-memory path on machines with plenty of memory, and it lets a program run on a large machine within the memory of a small one.
+
 ## Depending on it
 
 mruby-gpu-narray builds on this gem, and mruby-gpu-kernel and the coming image and camera gems will too. Until this gem is on mgem-list, such a gem names the GitHub repository and the branch in its `mrbgem.rake`:
@@ -186,7 +235,7 @@ A GPU gem includes one header, `<gpu_runtime.h>`, and never calls Vulkan itself.
 
 - `gpu_rt_context_get(mrb)` starts Vulkan the first time it is called, so a program that never uses the GPU never pays for it. The device is chosen there, as [Devices and features](#devices-and-features) describes; a gem does not choose it.
 - `gpu_rt_context_info` fills a `gpu_rt_device_info` with what `GPU.info` reports, including the device's index and its `gpu_rt_device_type`. `gpu_rt_context_has_feature` answers for one `gpu_rt_feature`.
-- A buffer is created with a size in bytes and a usage, and wrapped as a Ruby object at once, so that the GC frees it. `gpu_rt_buffer_get` reads the buffer of a `GPU::NArray` that Ruby passes in.
+- A buffer is created with a size in bytes and a usage, and wrapped as a Ruby object at once, so that the GC frees it. `gpu_rt_buffer_create` may run the GC, and then the batch; see [Memory and the GC](#memory-and-the-gc). `gpu_rt_buffer_get` reads the buffer of a `GPU::NArray` that Ruby passes in.
 - A buffer records a dtype (`float32`, `uint8`, `uint16` or `int32`) and a shape of up to `GPU_RT_MAX_DIMS` (4) dimensions. A description that names neither is one-dimensional float32, with the element count taken from the size. A description with a shape needs no size. A size that disagrees with the shape, or is not a whole number of elements, raises `ArgumentError`. The runtime does not convert or check elements; the gem reads the dtype and shape of a buffer and decides what to do.
 - A pipeline is created from SPIR-V bytes and a layout described by value: `{ .storage_buffers = 2, .push_constant_size = 4 }`, or with `.uniform_buffers = 1` for a shader that also reads a uniform buffer. The storage buffers take bindings 0, 1, ... of set 0 and the uniform buffers the bindings after them. The runtime does not read the SPIR-V, so the description has to match the shader.
 - Creating a pipeline that already exists, with the same SPIR-V and the same layout, returns another handle to it and compiles nothing. Each handle is released once.

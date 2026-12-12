@@ -36,46 +36,101 @@ static void gpu_buffer_free(mrb_state *mrb, void *p) {
 
 const struct mrb_data_type gpu_buffer_type = {"GPU::NArray", gpu_buffer_free};
 
-/* ---- Create a host-visible buffer of `size` bytes ----
+/* ---- Memory and the GC ----
  *
- * Raises rather than returning a half-built buffer. Because a raise unwinds
- * out of this function, each step releases what earlier steps created before
- * handing the failure to gpu_check. */
-GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t usage) {
-  GpuBuffer *buf = mrb_malloc(mrb, sizeof(GpuBuffer));
-  buf->size = size;
-  buf->usage = usage;
-  buf->buffer = VK_NULL_HANDLE;
-  buf->memory = VK_NULL_HANDLE;
-  /* Whole 32-bit words, so that a shader can read a uint8 or uint16 buffer as
-   * uint[] on a device without 8-bit or 16-bit storage access. */
-  buf->bytes = (size + 3) & ~(VkDeviceSize)3;
-  buf->epoch = 0;   /* never bound; no batch can be waiting on it */
-  buf->profile_mapped = 0;
-  if (buf->bytes == 0) buf->bytes = sizeof(float); /* avoid zero-size allocation */
-  char op[64];   /* the operation, for the message of a failure below */
-  snprintf(op, sizeof(op), "creating a buffer of %llu bytes", (unsigned long long)size);
-  buf->dtype = GPU_RT_DTYPE_FLOAT32;
-  buf->ndim = 1;
-  buf->count = (size_t)(size / sizeof(float));
-  buf->shape[0] = (uint32_t)buf->count;
-  for (int i = 1; i < GPU_RT_MAX_DIMS; i++) buf->shape[i] = 0;
+ * A buffer's memory is freed when the GC collects the Ruby object that owns
+ * it. mruby's GC counts objects, not device memory: an array of a million
+ * floats is one small object to it, so it runs rarely, and buffers that
+ * nothing reaches any more pile up until the device has no memory left. The
+ * runtime therefore starts the GC itself, in two places, both in
+ * gpu_buffer_create_bytes:
+ *
+ *   - Early. mem_bytes is the device memory the buffers hold. When creating a
+ *     buffer would make it grow by more than mem_gc_step since mem_gc_base,
+ *     a full GC runs first. mem_gc_base is what the buffers held after the
+ *     last GC the runtime started, lowered whenever they hold less than that.
+ *     So nothing needs to tell the runtime that mruby ran a GC of its own:
+ *     the finalizers of the buffers it freed lower mem_bytes, and with it
+ *     the base. Unreachable buffers never hold much more than one step.
+ *
+ *   - On failure. When the device (or the host, or GPU.memory_limit) has no
+ *     memory for a buffer, a full GC runs and the allocation is tried once
+ *     more. Only when that fails too is GPU::OutOfMemoryError raised. This
+ *     covers what the early GC does not see: memory that other programs
+ *     hold, and what a buffer costs the device beyond its size.
+ *
+ * A buffer that a recorded dispatch still uses is not freed by its finalizer
+ * but parked in the graveyard, until the batch has run. So after either GC,
+ * if the graveyard holds anything, the batch is run (a wait with the reason
+ * :memory in GPU.profile), and the memory is really back before the
+ * allocation goes on.
+ *
+ * What the GC may free here: only objects that nothing reaches. The objects
+ * a C function has made since it was called are in mruby's GC arena, its
+ * arguments and `self` are on the VM stack, and a buffer that is not wrapped
+ * yet is no GC object at all, so a caller's own buffers are safe as long as
+ * it follows the rule it already had to (gpu_runtime.h, gpu_rt_buffer_get):
+ * keep the object of a buffer in use reachable. The GC runs between two
+ * allocations and never during one: no half-built buffer exists when the
+ * finalizers run. This is no new kind of event for callers either:
+ * mrb_malloc already runs a full GC when the host is out of memory, and
+ * gpu_rt_buffer_wrap allocates an object, which can run GC steps. */
 
-  VkBufferUsageFlags vk_usage = 0;
-  if (usage & GPU_RT_BUFFER_STORAGE) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-  if (usage & GPU_RT_BUFFER_UNIFORM) vk_usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+#define GPU_MIB ((VkDeviceSize)1 << 20)
 
+/* The default step: an eighth of the heap, and at most 256 MiB. A Raspberry
+ * Pi 5 with 2 GB reports a heap of 987 MiB, so 123 MiB there. */
+#define GPU_GC_HEAP_SHARE 8
+#define GPU_GC_STEP_MAX (256 * GPU_MIB)
+#define GPU_GC_STEP_MIN GPU_MIB
+
+void gpu_memory_configure(void) {
+  if (g_ctx.gc_threshold_set) {
+    g_ctx.mem_gc_step = g_ctx.gc_threshold;
+    return;
+  }
+  VkDeviceSize step = g_ctx.mem_heap / GPU_GC_HEAP_SHARE;
+  if (step > GPU_GC_STEP_MAX) step = GPU_GC_STEP_MAX;
+  if (step < GPU_GC_STEP_MIN) step = GPU_GC_STEP_MIN;
+  g_ctx.mem_gc_step = step;
+}
+
+/* Run a full GC, and then the batch if freed buffers wait for it. May raise,
+ * when the batch fails. `retry` says that an allocation failed. */
+static void memory_collect(mrb_state *mrb, int retry) {
+  g_ctx.gc_runs++;
+  if (retry) g_ctx.gc_retries++;
+  mrb_full_gc(mrb);
+  if (g_ctx.graveyard_len > 0) gpu_flush(mrb, GPU_FLUSH_MEMORY);
+  g_ctx.mem_gc_base = g_ctx.mem_bytes;
+}
+
+/* Whether creating `bytes` more would take the buffers past the step. Only
+ * when something was allocated since the base: a GC then has something to
+ * look for. */
+static int memory_step_passed(VkDeviceSize bytes) {
+  if (g_ctx.mem_gc_step == 0 || g_ctx.mem_bytes <= g_ctx.mem_gc_base) return 0;
+  return g_ctx.mem_bytes - g_ctx.mem_gc_base + bytes > g_ctx.mem_gc_step;
+}
+
+/* What buffer_allocate names as the call when GPU.memory_limit refused. */
+static const char over_limit[] = "GPU.memory_limit";
+
+/* Create the Vulkan buffer and its memory for `buf`, whose `bytes` is set.
+ * Returns the VkResult and leaves nothing behind when it is not VK_SUCCESS;
+ * *call then names the Vulkan call. Two failures are not Vulkan's: *call is
+ * NULL when no memory type fits, and `over_limit` when the limit says no
+ * (the result is then VK_ERROR_OUT_OF_DEVICE_MEMORY). */
+static VkResult buffer_allocate(GpuBuffer *buf, VkBufferUsageFlags vk_usage, const char **call) {
   VkBufferCreateInfo bi = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
     .size = buf->bytes,
     .usage = vk_usage,
     .sharingMode = VK_SHARING_MODE_EXCLUSIVE
   };
+  *call = "vkCreateBuffer";
   VkResult r = vkCreateBuffer(g_ctx.device, &bi, NULL, &buf->buffer);
-  if (r != VK_SUCCESS) {
-    mrb_free(mrb, buf);
-    gpu_fail(mrb, r, "vkCreateBuffer", op);
-  }
+  if (r != VK_SUCCESS) return r;
 
   VkMemoryRequirements req;
   vkGetBufferMemoryRequirements(g_ctx.device, buf->buffer, &req);
@@ -98,9 +153,17 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
   }
   if (mem_idx == UINT32_MAX) {
     vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
-    mrb_free(mrb, buf);
-    GPU_RAISE(mrb, GPU_RT_ERROR_UNSUPPORTED,
-      "no host-visible, host-coherent memory type is available for a buffer");
+    *call = NULL;
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+  }
+
+  /* GPU.memory_limit: beyond it the runtime behaves as a device that has no
+   * memory left, without asking the device. */
+  if (g_ctx.mem_limit != 0 &&
+      (g_ctx.mem_bytes > g_ctx.mem_limit || req.size > g_ctx.mem_limit - g_ctx.mem_bytes)) {
+    vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
+    *call = over_limit;
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   }
 
   VkMemoryAllocateInfo ai = {
@@ -108,52 +171,135 @@ GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t u
     .allocationSize = req.size,
     .memoryTypeIndex = mem_idx
   };
+  *call = "vkAllocateMemory";
   r = vkAllocateMemory(g_ctx.device, &ai, NULL, &buf->memory);
   if (r != VK_SUCCESS) {
     vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
-    mrb_free(mrb, buf);
-    gpu_fail(mrb, r, "vkAllocateMemory", op);
+    return r;
   }
 
+  *call = "vkBindBufferMemory";
   r = vkBindBufferMemory(g_ctx.device, buf->buffer, buf->memory, 0);
   if (r != VK_SUCCESS) {
     vkFreeMemory(g_ctx.device, buf->memory, NULL);
     vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
-    mrb_free(mrb, buf);
-    gpu_fail(mrb, r, "vkBindBufferMemory", op);
+    return r;
   }
 
-  return buf;
+  buf->allocated = req.size;
+  g_ctx.mem_bytes += req.size;
+  g_ctx.mem_buffers++;
+  if (g_ctx.mem_bytes > g_ctx.mem_peak) g_ctx.mem_peak = g_ctx.mem_bytes;
+  return VK_SUCCESS;
 }
 
-/* ---- Free a buffer's GPU resources + the struct itself ----
+/* ---- Create a host-visible buffer of `size` bytes ----
  *
- * Runs as the GC finalizer, so it must not raise and must not block: a buffer
+ * Raises rather than returning a half-built buffer. A raise unwinds out of
+ * this function, so whatever exists is released before anything that can
+ * raise: the GC, the batch it may run, and the report of a failure. */
+GpuBuffer *gpu_buffer_create_bytes(mrb_state *mrb, VkDeviceSize size, uint32_t usage) {
+  /* Whole 32-bit words, so that a shader can read a uint8 or uint16 buffer as
+   * uint[] on a device without 8-bit or 16-bit storage access. */
+  VkDeviceSize bytes = (size + 3) & ~(VkDeviceSize)3;
+  if (bytes == 0) bytes = sizeof(float); /* avoid zero-size allocation */
+
+  VkBufferUsageFlags vk_usage = 0;
+  if (usage & GPU_RT_BUFFER_STORAGE) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  if (usage & GPU_RT_BUFFER_UNIFORM) vk_usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+
+  /* The early GC (see "Memory and the GC" above). */
+  int collected = 0;
+  if (memory_step_passed(bytes)) {
+    memory_collect(mrb, 0);
+    collected = 1;
+  }
+
+  for (;;) {
+    GpuBuffer *buf = mrb_malloc(mrb, sizeof(GpuBuffer));
+    buf->size = size;
+    buf->usage = usage;
+    buf->buffer = VK_NULL_HANDLE;
+    buf->memory = VK_NULL_HANDLE;
+    buf->bytes = bytes;
+    buf->allocated = 0;
+    buf->epoch = 0;   /* never bound; no batch can be waiting on it */
+    buf->profile_mapped = 0;
+    buf->dtype = GPU_RT_DTYPE_FLOAT32;
+    buf->ndim = 1;
+    buf->count = (size_t)(size / sizeof(float));
+    buf->shape[0] = (uint32_t)buf->count;
+    for (int i = 1; i < GPU_RT_MAX_DIMS; i++) buf->shape[i] = 0;
+
+    const char *call;
+    VkResult r = buffer_allocate(buf, vk_usage, &call);
+    if (r == VK_SUCCESS) return buf;
+    mrb_free(mrb, buf);
+
+    /* Out of memory: free what nothing reaches, and try once more. A GC that
+     * ran just above has already done that. */
+    if (!collected && call && gpu_result_kind(r) == GPU_RT_ERROR_OUT_OF_MEMORY) {
+      memory_collect(mrb, 1);
+      collected = 1;
+      continue;
+    }
+
+    char op[64];   /* the operation, for the message */
+    snprintf(op, sizeof(op), "creating a buffer of %llu bytes", (unsigned long long)size);
+    if (!call) {
+      GPU_RAISE(mrb, GPU_RT_ERROR_UNSUPPORTED,
+        "no host-visible, host-coherent memory type is available for a buffer");
+    }
+    if (call == over_limit) {
+      char msg[192];
+      snprintf(msg, sizeof(msg),
+        "%s: GPU.memory_limit is %llu bytes, and %llu bytes are in use by %u buffers",
+        op, (unsigned long long)g_ctx.mem_limit, (unsigned long long)g_ctx.mem_bytes,
+        (unsigned)g_ctx.mem_buffers);
+      mrb_raise(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_OUT_OF_MEMORY), msg);
+    }
+    gpu_fail(mrb, r, call, op);
+  }
+}
+
+/* ---- Free a buffer's GPU resources + the struct itself ---- */
+void gpu_buffer_free_now(mrb_state *mrb, GpuBuffer *buf) {
+  vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
+  vkFreeMemory(g_ctx.device, buf->memory, NULL);
+  g_ctx.mem_bytes -= buf->allocated;
+  g_ctx.mem_buffers--;
+  /* Whatever freed it, the runtime's GC or mruby's own: the early GC counts
+   * from the least the buffers have held. */
+  if (g_ctx.mem_bytes < g_ctx.mem_gc_base) g_ctx.mem_gc_base = g_ctx.mem_bytes;
+  mrb_free(mrb, buf);
+}
+
+/* Runs as the GC finalizer, so it must not raise and must not block: a buffer
  * the pending batch still references is parked in the graveyard and freed by
  * the next gpu_flush, after the GPU is done with it. */
 void destroy_buffer(mrb_state *mrb, GpuBuffer *buf) {
   if (!buf) return;
-  if (g_ctx.initialized) {
-    if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) {
-      if (g_ctx.graveyard_len == g_ctx.graveyard_cap) {
-        size_t cap = g_ctx.graveyard_cap ? g_ctx.graveyard_cap * 2 : 64;
-        GpuBuffer **g = realloc(g_ctx.graveyard, cap * sizeof(GpuBuffer *));
-        if (!g) {
-          /* Cannot park it and must not free it under the GPU's feet. Leaking
-           * one buffer is the least bad outcome inside a finalizer. */
-          fprintf(stderr, "mruby-gpu-runtime: out of memory deferring a buffer free; leaking it\n");
-          return;
-        }
-        g_ctx.graveyard = g;
-        g_ctx.graveyard_cap = cap;
-      }
-      g_ctx.graveyard[g_ctx.graveyard_len++] = buf;
-      return;
-    }
-    vkDestroyBuffer(g_ctx.device, buf->buffer, NULL);
-    vkFreeMemory(g_ctx.device, buf->memory, NULL);
+  if (!g_ctx.initialized) {   /* the device went first, and the memory with it */
+    mrb_free(mrb, buf);
+    return;
   }
-  mrb_free(mrb, buf);
+  if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) {
+    if (g_ctx.graveyard_len == g_ctx.graveyard_cap) {
+      size_t cap = g_ctx.graveyard_cap ? g_ctx.graveyard_cap * 2 : 64;
+      GpuBuffer **g = realloc(g_ctx.graveyard, cap * sizeof(GpuBuffer *));
+      if (!g) {
+        /* Cannot park it and must not free it under the GPU's feet. Leaking
+         * one buffer is the least bad outcome inside a finalizer. */
+        fprintf(stderr, "mruby-gpu-runtime: out of memory deferring a buffer free; leaking it\n");
+        return;
+      }
+      g_ctx.graveyard = g;
+      g_ctx.graveyard_cap = cap;
+    }
+    g_ctx.graveyard[g_ctx.graveyard_len++] = buf;
+    return;
+  }
+  gpu_buffer_free_now(mrb, buf);
 }
 
 /* ---- Wrap a buffer in a Ruby object of the given class ---- */
