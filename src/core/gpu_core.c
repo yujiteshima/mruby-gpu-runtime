@@ -6,7 +6,6 @@
  * API of include/gpu_runtime.h is a wrapper over this (src/gpu_api.c).
  */
 #include "gpu_core_internal.h"
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,8 +27,13 @@ long gpu_core_device_api_patch(void) {
   return g_ctx.initialized ? (long)VK_VERSION_PATCH(g_ctx.api_version) : 0;
 }
 
-long gpu_core_max_workgroups(void) { return g_ctx.initialized ? (long)g_ctx.max_workgroups : 0; }
-long gpu_core_device_index(void)   { return g_ctx.initialized ? (long)g_ctx.device_index : 0; }
+int64_t gpu_core_max_workgroups(void) {
+  return g_ctx.initialized ? (int64_t)g_ctx.max_workgroups : 0;
+}
+
+int64_t gpu_core_device_index(void) {
+  return g_ctx.initialized ? (int64_t)g_ctx.device_index : 0;
+}
 
 static long core_type(VkPhysicalDeviceType type) {
   switch (type) {
@@ -61,20 +65,20 @@ long gpu_core_has_feature(long feature) {
   return g_ctx.features[feature] ? 1 : 0;
 }
 
-long gpu_core_max_storage_buffers(void) {
-  return g_ctx.initialized ? (long)g_ctx.max_storage_buffers : 0;
+int64_t gpu_core_max_storage_buffers(void) {
+  return g_ctx.initialized ? (int64_t)g_ctx.max_storage_buffers : 0;
 }
 
-long gpu_core_max_uniform_buffers(void) {
-  return g_ctx.initialized ? (long)g_ctx.max_uniform_buffers : 0;
+int64_t gpu_core_max_uniform_buffers(void) {
+  return g_ctx.initialized ? (int64_t)g_ctx.max_uniform_buffers : 0;
 }
 
-long gpu_core_max_push_constant_size(void) {
-  return g_ctx.initialized ? (long)g_ctx.max_push_constant_size : 0;
+int64_t gpu_core_max_push_constant_size(void) {
+  return g_ctx.initialized ? (int64_t)g_ctx.max_push_constant_size : 0;
 }
 
-long gpu_core_max_uniform_buffer_size(void) {
-  return g_ctx.initialized ? (long)g_ctx.max_uniform_buffer_size : 0;
+int64_t gpu_core_max_uniform_buffer_size(void) {
+  return g_ctx.initialized ? (int64_t)g_ctx.max_uniform_buffer_size : 0;
 }
 
 /* ---- Choosing the device ---- */
@@ -82,27 +86,27 @@ long gpu_core_max_uniform_buffer_size(void) {
 static GpuDeviceEntry *g_listed = NULL;   /* the last gpu_core_devices() */
 static uint32_t g_listed_len = 0;
 
-long gpu_core_devices(void) {
+int64_t gpu_core_devices(void) {
   uint32_t count = 0;
   GpuDeviceEntry *entries = gpu_devices_list(&count);
   if (!entries) return -1;
   free(g_listed);
   g_listed = entries;
   g_listed_len = count;
-  return (long)count;
+  return (int64_t)count;
 }
 
-const char *gpu_core_devices_name(long index) {
-  if (index < 0 || (unsigned long)index >= g_listed_len) return NULL;
+const char *gpu_core_devices_name(int64_t index) {
+  if (index < 0 || (uint64_t)index >= g_listed_len) return NULL;
   return g_listed[index].name;
 }
 
-long gpu_core_devices_type(long index) {
-  if (index < 0 || (unsigned long)index >= g_listed_len) return GPU_CORE_DEVICE_TYPE_OTHER;
+long gpu_core_devices_type(int64_t index) {
+  if (index < 0 || (uint64_t)index >= g_listed_len) return GPU_CORE_DEVICE_TYPE_OTHER;
   return core_type(g_listed[index].type);
 }
 
-long gpu_core_device_choose(long by_index, long index, const char *name) {
+long gpu_core_device_choose(long by_index, int64_t index, const char *name) {
   return gpu_device_choose(by_index != 0, index, name);
 }
 
@@ -215,8 +219,8 @@ long   gpu_core_buffer_ndim(const GpuBuffer *buf)  { return (long)buf->ndim; }
 size_t gpu_core_buffer_count(const GpuBuffer *buf) { return buf->count; }
 long   gpu_core_buffer_usage(const GpuBuffer *buf) { return (long)buf->usage; }
 
-long gpu_core_buffer_dim(const GpuBuffer *buf, long axis) {
-  return axis >= 0 && axis < GPU_CORE_MAX_DIMS ? (long)buf->shape[axis] : 0;
+int64_t gpu_core_buffer_dim(const GpuBuffer *buf, long axis) {
+  return axis >= 0 && axis < GPU_CORE_MAX_DIMS ? (int64_t)buf->shape[axis] : 0;
 }
 
 uint32_t gpu_core_buffer_tag(const GpuBuffer *buf)          { return buf->tag; }
@@ -343,8 +347,13 @@ gpu_core_pipeline *gpu_core_pipeline_create(const void *spirv, size_t spirv_size
 
   gpu_core_pipeline *p = calloc(1, sizeof(*p));
   if (!p) {
-    return pipeline_failed(shown, "allocating the handle", "out of host memory",
-                           VK_ERROR_OUT_OF_HOST_MEMORY);
+    /* Not a pipeline that failed: the binding for mruby raises NoMemoryError
+     * for it, also with error_out. */
+    gpu_record(GPU_CORE_NO_MEMORY, (long)VK_ERROR_OUT_OF_HOST_MEMORY, "allocating the handle",
+               "out of host memory",
+               "gpu_rt_pipeline_create(%s): allocating the handle failed: out of host memory "
+               "(VkResult %d)", shown, (int)VK_ERROR_OUT_OF_HOST_MEMORY);
+    return NULL;
   }
   /* The label is only a name, so it may be lost when there is no memory. */
   if (label) {
@@ -544,11 +553,11 @@ long gpu_core_set_sync_mode(long eager) {
 
 /* ---- Memory (gpu_buffer.c, "Memory and the GC") ---- */
 
-static long clamp(VkDeviceSize n) {
-  return n > (VkDeviceSize)LONG_MAX ? LONG_MAX : (long)n;
+static int64_t clamp(VkDeviceSize n) {
+  return n > (VkDeviceSize)INT64_MAX ? INT64_MAX : (int64_t)n;
 }
 
-long gpu_core_memory(long stat) {
+int64_t gpu_core_memory(long stat) {
   switch (stat) {
     case GPU_CORE_MEMORY_BYTES:        return clamp(g_ctx.mem_bytes);
     case GPU_CORE_MEMORY_BUFFERS:      return clamp(g_ctx.mem_buffers);
@@ -567,18 +576,18 @@ long gpu_core_memory(long stat) {
   }
 }
 
-void gpu_core_set_gc_threshold(long bytes) {
+void gpu_core_set_gc_threshold(int64_t bytes) {
   g_ctx.gc_threshold_set = bytes >= 0;
   g_ctx.gc_threshold = bytes >= 0 ? (VkDeviceSize)bytes : 0;
   if (g_ctx.initialized) gpu_memory_configure();
 }
 
-void gpu_core_set_memory_limit(long bytes) {
+void gpu_core_set_memory_limit(int64_t bytes) {
   g_ctx.mem_limit = bytes > 0 ? (VkDeviceSize)bytes : 0;
   if (g_ctx.initialized) gpu_memory_pool_clear();
 }
 
-void gpu_core_set_pool_limit(long bytes) {
+void gpu_core_set_pool_limit(int64_t bytes) {
   g_ctx.pool_limit_set = bytes >= 0;
   g_ctx.pool_limit = bytes >= 0 ? (VkDeviceSize)bytes : 0;
   if (g_ctx.initialized) gpu_memory_configure();

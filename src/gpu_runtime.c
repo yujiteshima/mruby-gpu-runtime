@@ -9,16 +9,17 @@
 #include <mruby/array.h>
 #include <mruby/hash.h>
 #include <mruby/string.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 /* ---- The collect hook (gpu_core_set_collect) ----
  *
  * The core decides when a GC must run for device memory (gpu_buffer.c,
- * "Memory and the GC"), and this runs it. mrb_full_gc does nothing while the
- * GC is disabled (GC.disable) or objects are being iterated
- * (ObjectSpace.each_object): then no GC runs, and the core counts none. */
+ * "Memory and the GC"), and this runs it, on the state that last asked for a
+ * buffer (gpu_mrb_collect_for). mrb_full_gc does nothing while the GC is
+ * disabled (GC.disable) or objects are being iterated
+ * (ObjectSpace.each_object): then no GC runs, and the core counts none. Nor
+ * does one run when that state has closed and no other has asked since. */
 
 static mrb_state *g_mrb = NULL;
 
@@ -91,11 +92,11 @@ static mrb_value gpu_s_info(mrb_state *mrb, mrb_value self) {
  * the device, so it can be called before GPU.device=. */
 static mrb_value gpu_s_devices(mrb_state *mrb, mrb_value self) {
   /* The core keeps the list, so building the Ruby objects may raise. */
-  long count = gpu_core_devices();
+  int64_t count = gpu_core_devices();
   if (count < 0) gpu_mrb_raise_last(mrb);
 
   mrb_value ary = mrb_ary_new_capa(mrb, (mrb_int)count);
-  for (long i = 0; i < count; i++) {
+  for (int64_t i = 0; i < count; i++) {
     mrb_value d = mrb_hash_new(mrb);
     mrb_hash_set(mrb, d, mrb_symbol_value(mrb_intern_lit(mrb, "index")),
                  mrb_fixnum_value((mrb_int)i));
@@ -126,7 +127,7 @@ static mrb_value gpu_s_set_device(mrb_state *mrb, mrb_value self) {
   if (mrb_nil_p(v)) {
     r = gpu_core_device_choose(0, 0, NULL);
   } else if (mrb_integer_p(v)) {
-    r = gpu_core_device_choose(1, (long)mrb_integer(v), NULL);
+    r = gpu_core_device_choose(1, (int64_t)mrb_integer(v), NULL);
   } else if (mrb_string_p(v)) {
     r = gpu_core_device_choose(0, 0, mrb_string_value_cstr(mrb, &v));
   } else {
@@ -180,9 +181,8 @@ static mrb_value gpu_s_set_sync_mode(mrb_state *mrb, mrb_value self) {
 
 /* ---- Buffer memory (gpu_buffer.c, "Memory and the GC") ---- */
 
-static mrb_value bytes_value(mrb_state *mrb, long n) {
-  return mrb_int_value(mrb, (unsigned long)n > (unsigned long)MRB_INT_MAX ? MRB_INT_MAX
-                                                                         : (mrb_int)n);
+static mrb_value bytes_value(mrb_state *mrb, int64_t n) {
+  return mrb_int_value(mrb, (uint64_t)n > (uint64_t)MRB_INT_MAX ? MRB_INT_MAX : (mrb_int)n);
 }
 
 static mrb_value stat_value(mrb_state *mrb, long stat) {
@@ -218,7 +218,7 @@ static mrb_value stat_value(mrb_state *mrb, long stat) {
  * Starts the device, like GPU.info. */
 static mrb_value gpu_s_memory(mrb_state *mrb, mrb_value self) {
   start(mrb);
-  const long limit = gpu_core_memory(GPU_CORE_MEMORY_LIMIT);
+  const int64_t limit = gpu_core_memory(GPU_CORE_MEMORY_LIMIT);
   mrb_value h = mrb_hash_new(mrb);
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "bytes")),
                stat_value(mrb, GPU_CORE_MEMORY_BYTES));
@@ -251,7 +251,7 @@ static mrb_value gpu_s_memory(mrb_state *mrb, mrb_value self) {
 
 /* The argument of GPU.gc_threshold=, GPU.memory_limit= and GPU.pool_limit=: nil, or a number
  * of bytes that is not negative. Returns 0 for nil. */
-static int bytes_arg(mrb_state *mrb, const char *name, long *out) {
+static int bytes_arg(mrb_state *mrb, const char *name, int64_t *out) {
   mrb_value v;
   mrb_get_args(mrb, "o", &v);
   *out = 0;
@@ -263,8 +263,7 @@ static int bytes_arg(mrb_state *mrb, const char *name, long *out) {
   if (mrb_integer(v) < 0) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "%s takes a number of bytes, and %v is negative", name, v);
   }
-  /* An mrb_int above LONG_MAX only where long is 32 bits: as good as no limit. */
-  *out = (uint64_t)mrb_integer(v) > (uint64_t)LONG_MAX ? LONG_MAX : (long)mrb_integer(v);
+  *out = (int64_t)mrb_integer(v);
   return 1;
 }
 
@@ -275,7 +274,7 @@ static int bytes_arg(mrb_state *mrb, const char *name, long *out) {
  * fails. nil is the default again, an eighth of the heap and at most 256 MiB.
  * Does not start the device. */
 static mrb_value gpu_s_set_gc_threshold(mrb_state *mrb, mrb_value self) {
-  long bytes;
+  int64_t bytes;
   int set = bytes_arg(mrb, "GPU.gc_threshold=", &bytes);
   gpu_core_set_gc_threshold(set ? bytes : -1);
   return mrb_get_arg1(mrb);
@@ -293,7 +292,7 @@ static mrb_value gpu_s_set_gc_threshold(mrb_state *mrb, mrb_value self) {
  * pool, so that it counts from the buffers in use. Does not start the
  * device. */
 static mrb_value gpu_s_set_memory_limit(mrb_state *mrb, mrb_value self) {
-  long bytes;
+  int64_t bytes;
   if (bytes_arg(mrb, "GPU.memory_limit=", &bytes) && bytes == 0) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "GPU.memory_limit= takes a number of bytes above 0, or nil");
   }
@@ -311,7 +310,7 @@ static mrb_value gpu_s_set_memory_limit(mrb_state *mrb, mrb_value self) {
  * memory, and at least 4096 bytes. A pool that holds more than a new limit
  * gives the oldest buffers back at once. Does not start the device. */
 static mrb_value gpu_s_set_pool_limit(mrb_state *mrb, mrb_value self) {
-  long bytes;
+  int64_t bytes;
   int set = bytes_arg(mrb, "GPU.pool_limit=", &bytes);
   gpu_core_set_pool_limit(set ? bytes : -1);
   return mrb_get_arg1(mrb);
@@ -345,10 +344,15 @@ void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
   mrb_define_class_under(mrb, gpu, "ShapeError",       E_ARGUMENT_ERROR);
 }
 
+/* Closing a state shuts the device down, as the runtime has always done, even
+ * while another state is open: that state must then hold nothing on the
+ * device. The hooks stay. They are the same functions for every state, and the
+ * states still open need them: without them a state would get no GC when a
+ * buffer does not fit, and GPU.profile would have nothing to record with. Only
+ * the state that closes is forgotten, so that the collect hook never runs the
+ * GC of a state that is gone. The next buffer that another state asks for sets
+ * it again (gpu_rt_buffer_create). */
 void mrb_mruby_gpu_runtime_gem_final(mrb_state *mrb) {
-  (void)mrb;
   gpu_core_shutdown();   /* calls the profiler's shutdown hook */
-  gpu_core_set_profiler(NULL);
-  gpu_core_set_collect(NULL);
-  g_mrb = NULL;
+  if (g_mrb == mrb) g_mrb = NULL;
 }

@@ -35,13 +35,15 @@ struct gpu_rt_context { GpuCtx *ctx; };
  *   GPU_CORE_RUNTIME                   RuntimeError
  *   GPU_CORE_IO                        SystemCallError (mrb_sys_fail), with its errno
  *   GPU_CORE_CAMERA                    GPU::Camera::Error, or GPU::Error without the gem
+ *   GPU_CORE_NO_MEMORY                 NoMemoryError: mruby's own, as mrb_malloc raises it
  *
  * Call it right after the failing call: the record holds one failure. */
 mrb_noreturn void gpu_mrb_raise_last(mrb_state *mrb);
 
 /* The core's collect hook runs a full GC of this state (gpu_runtime.c).
- * The gem's init sets it, and gpu_rt_buffer_create sets it again for the
- * state that asks for a buffer. */
+ * The gem's init sets it, gpu_rt_buffer_create sets it again for the state
+ * that asks for a buffer, and the gem's final forgets it when that state
+ * closes. */
 void gpu_mrb_collect_for(mrb_state *mrb);
 
 /* Raise GPU::Error or one of its subclasses with a fixed message. */

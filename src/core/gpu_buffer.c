@@ -348,7 +348,7 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
     GpuBuffer *buf = malloc(sizeof(GpuBuffer));
     if (!buf) {
       snprintf(op, sizeof(op), "creating a buffer of %llu bytes", (unsigned long long)size);
-      gpu_core_fail(GPU_CORE_OUT_OF_MEMORY, "%s: out of host memory", op);
+      gpu_core_fail(GPU_CORE_NO_MEMORY, "%s: out of host memory", op);
       return NULL;
     }
     buf->size = size;
