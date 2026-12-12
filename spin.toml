@@ -1,0 +1,8 @@
+# The spin package: the binding for Spinel (gpu_runtime.rb) over the core.
+# The same repository is the mrbgem (mrbgem.rake). See docs/spinel.md,
+# section 2, and README.md, "The Spinel form".
+[package]
+name = "gpu_runtime"
+version = "0.1.0"
+sources = ["src/core/*.c"]
+exclude = ["src/*.c"]        # the binding for mruby: without this line spin warns about each file

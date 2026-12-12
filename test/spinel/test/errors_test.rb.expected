@@ -1,0 +1,56 @@
+-1: recorded as 1, returned -1
+  GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind -1, 100%
+0: recorded as 1, returned -1
+  GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 0, 100%
+1: recorded as 1, returned -1
+  GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 1, 100%
+2: recorded as 2, returned -1
+  GPU::DeviceError < GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 2, 100%
+3: recorded as 3, returned -1
+  GPU::OutOfMemoryError < GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 3, 100%
+4: recorded as 4, returned -1
+  GPU::UnsupportedError < GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 4, 100%
+5: recorded as 5, returned -1
+  GPU::CompileError < GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 5, 100%
+6: recorded as 6, returned -1
+  GPU::ShapeError < ArgumentError < StandardError < Exception < Object < BasicObject
+  failure of kind 6, 100%
+7: recorded as 7, returned -1
+  ArgumentError < StandardError < Exception < Object < BasicObject
+  failure of kind 7, 100%
+8: recorded as 8, returned -1
+  TypeError < StandardError < Exception < Object < BasicObject
+  failure of kind 8, 100%
+9: recorded as 9, returned -1
+  RangeError < StandardError < Exception < Object < BasicObject
+  failure of kind 9, 100%
+10: recorded as 10, returned -1
+  IndexError < StandardError < Exception < Object < BasicObject
+  failure of kind 10, 100%
+11: recorded as 11, returned -1
+  RuntimeError < StandardError < Exception < Object < BasicObject
+  failure of kind 11, 100%
+12: recorded as 12, returned -1
+  Errno::ENOENT < SystemCallError < StandardError < Exception < Object < BasicObject
+  No such file or directory - failure of kind 12, 100%
+13: recorded as 13, returned -1
+  GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 13, 100%
+14: recorded as 1, returned -1
+  GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 14, 100%
+== the rest of the record
+a shape has 3 of four
+0
+nil
+nil
+== rescue
+GPU::ShapeError: caught as an ArgumentError
+GPU::OutOfMemoryError: caught as a GPU::Error

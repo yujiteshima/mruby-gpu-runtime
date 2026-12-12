@@ -1,0 +1,8 @@
+# The programs that `spin test` runs on the binding for Spinel: run it in
+# this directory. See README.md in this directory.
+[package]
+name = "gpu_runtime_test"
+version = "0.1.0"
+
+[dependencies]
+gpu_runtime = { path = "../.." }

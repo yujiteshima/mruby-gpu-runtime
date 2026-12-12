@@ -1,0 +1,84 @@
+# test/spinel: the binding for Spinel
+
+Programs that run the binding for Spinel (`gpu_runtime.rb` at the root of the
+repository) over the core, with `spin test`. Each `test/*.rb` is one program.
+Its output must equal its `test/*.rb.expected`, byte for byte.
+
+| Program | What it runs |
+|---|---|
+| `gpu_test.rb` | The `GPU` module through what both forms have: error classes, the batch, the memory settings and their errors, `GPU.info`, `GPU.devices`, `GPU.device=` |
+| `errors_test.rb` | Every kind of the core's last-error record, through `GPU.raise_last`: class, ancestors, message |
+| `buffers_test.rb` | Buffers through `GPU::Native`: shape, dtype, tag, bytes in and out, the errors of the core, the pool |
+| `collect_test.rb` | The collect hook: 4,000 buffers that nothing holds, with a collection every 16, and `GPU.memory_limit` |
+
+This directory is a spin application, because `spin test` runs the programs
+in `test/` of the directory it runs in. Its `spin.toml` names the repository
+root as the package `gpu_runtime`, so the programs run the core and the
+binding of this checkout. `gpu_runtime_test.rb` is what the programs share:
+`TestBuffer`, a buffer object as a gem's binding makes one.
+
+## Running them
+
+Build Spinel at the commit that CI uses (`SPINEL_COMMIT` in
+`.github/workflows/ci.yml`). Building it needs a Ruby with Prism (3.4 or later):
+
+```sh
+git clone https://github.com/matz/spinel.git
+cd spinel && git checkout <SPINEL_COMMIT> && make deps && make && make install PREFIX=$HOME/spinel
+```
+
+Then, from this directory:
+
+```sh
+export PATH=$HOME/spinel/bin:$PATH
+export XDG_CACHE_HOME=$PWD/.cache    # spin's caches, kept apart from other checkouts
+spin test
+```
+
+On macOS with Homebrew's Vulkan loader, add
+`CPATH=/opt/homebrew/include LIBRARY_PATH=/opt/homebrew/lib`. On Linux, the
+Vulkan loader's development files (`libvulkan-dev`).
+
+A program that changes what it prints needs its `.expected` written again.
+`spin test --regen` cannot do it, because it runs the programs under CRuby,
+which has no binding. Run the built program instead, and read the difference
+before you commit it:
+
+```sh
+spin test gpu_test.rb; ./build/test/gpu_test > test/gpu_test.rb.expected 2>&1
+```
+
+## Both forms
+
+`gpu_test.rb` uses only what both forms have, so mruby runs it too:
+
+```sh
+<mruby build>/bin/mruby test/spinel/test/gpu_test.rb | diff test/spinel/test/gpu_test.rb.expected -
+```
+
+CI does this in this gem's own suite (`TWIN_TESTS`), with mruby 3.4.0 and
+4.0.0. The other programs use `GPU::Native`, the core's functions, which only
+the Spinel form has.
+
+## Without spin, on a machine without Spinel
+
+`spin pack` writes a directory that builds a program from C alone, with a C
+compiler and `make`. It packs `bin/*.rb`, not tests, so copy the program
+first:
+
+```sh
+mkdir -p bin && cp test/collect_test.rb bin/
+spin pack collect_test    # build/pack/collect_test: make, then run ./collect_test
+```
+
+This is how the programs run on the Raspberry Pi 5, whose Ruby cannot build
+Spinel.
+
+## Rules for the programs
+
+- Print nothing that depends on the machine: device names, heap sizes, and
+  memory that the device rounds up. `collect_test.rb` counts in buffers for
+  that reason.
+- Print no Float: `Float#to_s` differs between Spinel and mruby.
+- `GPU::Native` is spelled out. Spinel does not follow a constant that names a
+  module (`N = GPU::Native`) to its functions or its constants.

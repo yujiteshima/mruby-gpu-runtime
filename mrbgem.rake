@@ -16,6 +16,11 @@ MRuby::Gem::Specification.new('mruby-gpu-runtime') do |spec|
   }
   spec.export_include_paths << File.join(dir, 'src/core')
 
+  # The tests are test/*.rb. mruby reads test/**/*.rb by default, and
+  # test/spinel/ holds the programs that `spin test` runs on the binding for
+  # Spinel (test/spinel/README.md).
+  spec.test_rbfiles = Dir.glob(File.join(dir, 'test/*.rb')).sort
+
   # gpu_runtime.h is for the gems built on this one. mruby 4.0 adds a
   # dependency's include/ only to the gems that list it directly, so export it
   # explicitly: mruby-gpu-kernel reaches it through mruby-gpu-narray.

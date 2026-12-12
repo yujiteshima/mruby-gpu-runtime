@@ -1,0 +1,50 @@
+== error classes
+GPU::Error < StandardError < Exception < Object < BasicObject
+GPU::DeviceError < GPU::Error < StandardError < Exception < Object < BasicObject
+GPU::OutOfMemoryError < GPU::Error < StandardError < Exception < Object < BasicObject
+GPU::UnsupportedError < GPU::Error < StandardError < Exception < Object < BasicObject
+GPU::CompileError < GPU::Error < StandardError < Exception < Object < BasicObject
+GPU::ShapeError < ArgumentError < StandardError < Exception < Object < BasicObject
+== the batch
+:deferred
+0
+nil
+:eager
+:deferred
+ArgumentError: GPU.sync_mode must be :deferred or :eager, got :fast
+TypeError: 1 is not a symbol nor a string
+TypeError: nil is not a symbol nor a string
+:deferred
+== memory settings
+TypeError: GPU.gc_threshold= takes a number of bytes (Integer) or nil, got Float
+ArgumentError: GPU.gc_threshold= takes a number of bytes, and -1 is negative
+ArgumentError: GPU.memory_limit= takes a number of bytes above 0, or nil
+TypeError: GPU.memory_limit= takes a number of bytes (Integer) or nil, got String
+ArgumentError: GPU.memory_limit= takes a number of bytes, and -4096 is negative
+TypeError: GPU.pool_limit= takes a number of bytes (Integer) or nil, got Symbol
+bytes buffers peak_bytes heap_bytes gc_threshold gc_runs gc_retries limit pool_bytes pool_buffers pool_limit pool_hits pool_misses
+65536
+1073741824
+0
+0
+nil
+true
+true
+true
+== the device
+device api_version backend max_workgroups device_index device_type features
+storage_8bit timestamp_query subgroups memory_budget
+Vulkan
+true
+true
+3
+true
+true
+true
+true
+true
+index name type
+TypeError: GPU.device= takes an index (Integer), a name (String) or nil, got Float
+TypeError: GPU.device= takes an index (Integer), a name (String) or nil, got Symbol
+ArgumentError: GPU.device = "a device this machine does not have": no Vulkan device has this name.
+true
