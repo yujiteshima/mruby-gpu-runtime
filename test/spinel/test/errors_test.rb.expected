@@ -43,9 +43,12 @@
 13: recorded as 13, returned -1
   GPU::Error < StandardError < Exception < Object < BasicObject
   failure of kind 13, 100%
-14: recorded as 1, returned -1
-  GPU::Error < StandardError < Exception < Object < BasicObject
+14: recorded as 14, returned -1
+  NoMemoryError < Exception < Object < BasicObject
   failure of kind 14, 100%
+15: recorded as 1, returned -1
+  GPU::Error < StandardError < Exception < Object < BasicObject
+  failure of kind 15, 100%
 == the rest of the record
 a shape has 3 of four
 0

@@ -42,7 +42,8 @@ module GPU
     ffi_const :GPU_CORE_RUNTIME,       11
     ffi_const :GPU_CORE_IO,            12
     ffi_const :GPU_CORE_CAMERA,        13
-    ffi_const :GPU_CORE_KIND_COUNT,    14
+    ffi_const :GPU_CORE_NO_MEMORY,     14
+    ffi_const :GPU_CORE_KIND_COUNT,    15
 
     # gpu_core_feature
     ffi_const :GPU_CORE_FEATURE_STORAGE_8BIT,    0
@@ -102,20 +103,20 @@ module GPU
     ffi_func :gpu_core_device_api_major, [], :long
     ffi_func :gpu_core_device_api_minor, [], :long
     ffi_func :gpu_core_device_api_patch, [], :long
-    ffi_func :gpu_core_max_workgroups,   [], :long
-    ffi_func :gpu_core_device_index,     [], :long
+    ffi_func :gpu_core_max_workgroups,   [], :int64
+    ffi_func :gpu_core_device_index,     [], :int64
     ffi_func :gpu_core_device_type,      [], :long
     ffi_func :gpu_core_has_feature,      [:long], :long
     ffi_func :gpu_core_device_type_name, [:long], :str
-    ffi_func :gpu_core_max_storage_buffers,    [], :long
-    ffi_func :gpu_core_max_uniform_buffers,    [], :long
-    ffi_func :gpu_core_max_push_constant_size, [], :long
-    ffi_func :gpu_core_max_uniform_buffer_size, [], :long
+    ffi_func :gpu_core_max_storage_buffers,    [], :int64
+    ffi_func :gpu_core_max_uniform_buffers,    [], :int64
+    ffi_func :gpu_core_max_push_constant_size, [], :int64
+    ffi_func :gpu_core_max_uniform_buffer_size, [], :int64
 
-    ffi_func :gpu_core_devices,       [], :long
-    ffi_func :gpu_core_devices_name,  [:long], :str
-    ffi_func :gpu_core_devices_type,  [:long], :long
-    ffi_func :gpu_core_device_choose, [:long, :long, :str], :long
+    ffi_func :gpu_core_devices,       [], :int64
+    ffi_func :gpu_core_devices_name,  [:int64], :str
+    ffi_func :gpu_core_devices_type,  [:int64], :long
+    ffi_func :gpu_core_device_choose, [:long, :int64, :str], :long
 
     # Buffers
     ffi_func :gpu_core_dtype_size, [:long], :size_t
@@ -126,7 +127,7 @@ module GPU
     ffi_func :gpu_core_buffer_size,    [:ptr], :size_t
     ffi_func :gpu_core_buffer_dtype,   [:ptr], :long
     ffi_func :gpu_core_buffer_ndim,    [:ptr], :long
-    ffi_func :gpu_core_buffer_dim,     [:ptr, :long], :long
+    ffi_func :gpu_core_buffer_dim,     [:ptr, :long], :int64
     ffi_func :gpu_core_buffer_count,   [:ptr], :size_t
     ffi_func :gpu_core_buffer_usage,   [:ptr], :long
     ffi_func :gpu_core_buffer_tag,     [:ptr], :uint32
@@ -148,10 +149,10 @@ module GPU
     ffi_func :gpu_core_set_sync_mode, [:long], :long
 
     # Memory
-    ffi_func :gpu_core_memory,           [:long], :long
-    ffi_func :gpu_core_set_gc_threshold, [:long], :void
-    ffi_func :gpu_core_set_memory_limit, [:long], :void
-    ffi_func :gpu_core_set_pool_limit,   [:long], :void
+    ffi_func :gpu_core_memory,           [:long], :int64
+    ffi_func :gpu_core_set_gc_threshold, [:int64], :void
+    ffi_func :gpu_core_set_memory_limit, [:int64], :void
+    ffi_func :gpu_core_set_pool_limit,   [:int64], :void
   end
 
   class Error < StandardError; end
@@ -179,6 +180,7 @@ module GPU
     raise IndexError, message if kind == Native::GPU_CORE_INDEX
     raise RuntimeError, message if kind == Native::GPU_CORE_RUNTIME
     raise SystemCallError.new(message, Native.gpu_core_last_error_errno) if kind == Native::GPU_CORE_IO
+    raise NoMemoryError, message if kind == Native::GPU_CORE_NO_MEMORY
     if kind == Native::GPU_CORE_CAMERA && defined?(GPU::Camera::Error)
       raise GPU::Camera::Error, message   # gpu_camera.rb defines it
     end

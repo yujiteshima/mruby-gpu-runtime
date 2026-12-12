@@ -11,7 +11,7 @@ while kind <= GPU::Native::GPU_CORE_KIND_COUNT
   r = GPU::Native.gpu_core_fail(kind, "%s", message)
   begin
     GPU.raise_last
-  rescue StandardError => e
+  rescue StandardError, NoMemoryError => e
     puts "#{kind}: recorded as #{GPU::Native.gpu_core_last_error_kind}, returned #{r}"
     puts "  #{ancestry(e.class)}"
     puts "  #{e.message}"
