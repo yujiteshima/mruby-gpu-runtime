@@ -168,7 +168,7 @@ a = GPU::SFloat.new(1 << 20).seq
 loop { (a * 2 + 1 - 3 + 4).head(8) }   # four temporaries of 4 MB in each round
 ```
 
-On a Raspberry Pi 5 with 2 GB (V3D, a heap of 987 MiB), this loop used to raise `GPU::OutOfMemoryError` after 60 to 80 rounds. Now the buffers hold at most 128 MiB however long it runs.
+On a Raspberry Pi 5 with 2 GB (V3D, a heap of 987 MiB), this loop used to raise `GPU::OutOfMemoryError` after 60 to 80 rounds. Now the buffers hold at most 132 MiB however long it runs.
 
 The runtime starts a full GC in two places, both when a buffer is created:
 
@@ -180,14 +180,14 @@ The runtime starts a full GC in two places, both when a buffer is created:
 - **The batch.** A buffer that a recorded dispatch still uses is not freed when the GC collects it, but after the batch has run. After a failed allocation, the runtime therefore runs the batch if any such buffer waits. After an early GC, it runs the batch only when the buffers that wait hold a threshold's worth: the temporaries of the expression being evaluated are usually among them, and running the batch for those few would cut every batch short. What still waits is freed at the next sync point. `GPU.profile` shows a batch run for this reason as a wait with the reason `:memory`. It is one more early sync point, like a full batch. The profile does not show the host time of the GC itself.
 - **What the GC frees** is what nothing reaches, as always. In a gem's C code, the objects made since the function was called are in mruby's GC arena, the arguments and `self` are on the VM stack, and a buffer that is not wrapped yet is not a GC object. So `gpu_rt_buffer_create` frees nothing that its caller still uses, as long as the caller keeps the object of each buffer reachable, which `gpu_rt_buffer_get` already asks for. A gem that restores the GC arena itself must keep its buffers reachable some other way. The GC runs between two allocations, never during one.
 - **`GC.disable`** also stops the GCs that the runtime starts, and so does a block of `ObjectSpace.each_object` while it runs. No GC is counted then. A failed allocation still runs the batch if freed buffers wait for it, is tried once more, and then raises.
-- **The cost** is one full GC for each threshold's worth of new buffers, or one for every four buffers when they are large. In the loop above that is one GC in 7.5 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
+- **The cost** is one full GC for each threshold's worth of new buffers, or one for every four buffers when they are large. In the loop above that is one GC in about 8 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
 
 `GPU.memory` reports what the buffers hold and what the runtime did:
 
 ```ruby
 GPU.memory
-# => {bytes: 96474880, buffers: 23, peak_bytes: 134225920, heap_bytes: 1035454464,
-#     gc_threshold: 129431808, gc_runs: 266, gc_retries: 0, limit: nil}
+# => {bytes: 130029568, buffers: 31, peak_bytes: 138420224, heap_bytes: 1035454464,
+#     gc_threshold: 129431808, gc_runs: 260, gc_retries: 0, limit: nil}
 ```
 
 | Key | |
