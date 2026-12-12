@@ -63,16 +63,19 @@ the Spinel form has.
 ## Without spin, on a machine without Spinel
 
 `spin pack` writes a directory that builds a program from C alone, with a C
-compiler and `make`. It packs `bin/*.rb`, not tests, so copy the program
-first:
+compiler and `make`. Run the `spin` of Spinel's build tree, `bin/spin` in the
+clone: the tree that `make install` writes has no C sources of Spinel's
+runtime, and `spin pack` stops there with "no runtime sources". It packs
+`bin/*.rb`, not tests, so copy the program first:
 
 ```sh
 mkdir -p bin && cp test/collect_test.rb bin/
-spin pack collect_test    # build/pack/collect_test: make, then run ./collect_test
+<the clone of spinel>/bin/spin pack collect_test
+cd build/pack/collect_test && make && ./collect_test
 ```
 
 This is how the programs run on the Raspberry Pi 5, whose Ruby cannot build
-Spinel.
+Spinel. Git ignores `bin/`, `build/` and `.cache/` here.
 
 ## Rules for the programs
 
