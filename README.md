@@ -16,6 +16,7 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 - The device can be chosen, and `GPU.info[:features]` says what it can do; see [Devices and features](#devices-and-features).
 - `GPU.profile { ... }` shows where the time of a block goes, as a table and as a trace for Perfetto; see [Profiling](#profiling).
 - The Vulkan code is a core in plain C, with no mruby header and with its errors as values, under the binding for mruby; see [The core](#the-core).
+- The same core runs under Spinel, with a binding in Ruby: the `GPU` module, its errors and the GC for device memory, but not the profiler yet; see [The Spinel form](#the-spinel-form).
 
 ## What it will provide
 
@@ -391,6 +392,35 @@ The C of this gem is in two parts, so that a second form of the runtime, for [Sp
 The core decides when a GC must run for device memory ([Memory and the GC](#memory-and-the-gc)). How to run one is up to the binding, through a hook (`gpu_core_set_collect`): the binding for mruby runs `mrb_full_gc`, and returns that it ran none while the GC is disabled.
 
 The CI builds the core alone, with gcc and clang, `-Wall -Werror` and no mruby include path, and links it with nothing but the Vulkan loader; see `Build the core alone` in [docs/ci-template.md](docs/ci-template.md).
+
+## The Spinel form
+
+[Spinel](https://github.com/matz/spinel) compiles a Ruby program ahead of time into one executable. This repository is a spin package as well as an mrbgem: `spin.toml` makes it the package `gpu_runtime`, and `require "gpu_runtime"` loads [`gpu_runtime.rb`](gpu_runtime.rb), the binding for Spinel. It declares the core's functions with `ffi_func` and defines the `GPU` module over them in Ruby. spin compiles the core, `src/core/`, and never the binding for mruby. The design is in [docs/spinel.md](docs/spinel.md).
+
+```toml
+# spin.toml of an application
+[dependencies]
+gpu_runtime = { git = "https://github.com/yujiteshima/mruby-gpu-runtime" }
+```
+
+What each form has:
+
+| | mruby | Spinel |
+|---|---|---|
+| `GPU.info`, `GPU.device_name`, `GPU.devices`, `GPU.device=` | Yes | Yes |
+| `GPU.sync`, `GPU.pending`, `GPU.sync_mode`, `GPU.sync_mode=` | Yes | Yes |
+| `GPU.memory`, `GPU.gc_threshold=`, `GPU.memory_limit=`, `GPU.pool_limit=` | Yes | Yes |
+| `GPU::Error` and its subclasses | Yes | Yes: the same classes, the same messages |
+| Buffers and pipelines, for the other gems | The C API, `include/gpu_runtime.h` | `GPU::Native`, the core's functions, and `GPU.raise_last` |
+| A GC for device memory ([Memory and the GC](#memory-and-the-gc)) | `mrb_full_gc` | `GC.start`, from an `ffi_callback` |
+| `GPU.profile`, `GPU.profiling?`, `GPU::Profile` | Yes | Not yet |
+| narray, kernel, image and camera | Yes | Not yet: each gem gets a binding for Spinel in turn |
+
+The two bindings give the same answers because the core decides everything but the Ruby objects: the messages are the core's, and each kind of error becomes the same class in both (`gpu_mrb_raise_last` in `src/gpu_api.c`, `GPU.raise_last` in `gpu_runtime.rb`). Spinel runs no final functions of gems, so the device is shut down in `at_exit`, and a buffer freed after that frees its host memory only.
+
+For the binding of another gem, `gpu_runtime.rb` lists the rules. The one that matters most: an object whose buffer handle is passed to a core function is held in a local, in `self` or in an argument until the call returns. The core may start a GC inside the call, and the GC must not free a buffer that the call is using.
+
+[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, and the collect hook. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`). The program that uses only what both forms have runs under mruby too, and must print the same bytes.
 
 ## Build and test
 
