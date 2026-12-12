@@ -458,6 +458,39 @@ if Object.const_defined?(:File)
   File.delete(path) rescue nil
 end
 
+# ---- buffer memory: GPU.memory, GPU.gc_threshold=, GPU.memory_limit= ----
+mem = GPU.memory
+puts "memory: #{mem.inspect}"
+assert_true("GPU.memory has its eight keys",
+            mem.keys.sort == [:buffers, :bytes, :gc_retries, :gc_runs, :gc_threshold, :heap_bytes, :limit, :peak_bytes],
+            mem.keys.inspect)
+assert_true("the heap has a size", mem[:heap_bytes].is_a?(Integer) && mem[:heap_bytes] > 0, mem.inspect)
+mib = 1 << 20
+default_step = [[mem[:heap_bytes] / 8, 256 * mib].min, mib].max
+assert_true("the default gc_threshold is an eighth of the heap, at most 256 MiB",
+            mem[:gc_threshold] == default_step, "#{mem[:gc_threshold]} vs #{default_step}")
+assert_true("there is no memory limit by default", mem[:limit].nil?, mem.inspect)
+assert_true("the counts are Integers that are not negative",
+            [:bytes, :buffers, :peak_bytes, :gc_runs, :gc_retries].all? { |k| mem[k].is_a?(Integer) && mem[k] >= 0 },
+            mem.inspect)
+GPU.gc_threshold = 12345
+assert_true("GPU.gc_threshold= sets the step", GPU.memory[:gc_threshold] == 12345)
+GPU.gc_threshold = 0
+assert_true("0 turns the early GC off", GPU.memory[:gc_threshold] == 0)
+GPU.gc_threshold = nil
+assert_true("nil is the default again", GPU.memory[:gc_threshold] == default_step)
+GPU.memory_limit = 1 << 30
+assert_true("GPU.memory_limit= sets the limit", GPU.memory[:limit] == 1 << 30)
+GPU.memory_limit = nil
+assert_true("nil is no limit again", GPU.memory[:limit].nil?)
+assert_raise_with("a negative gc_threshold is an ArgumentError", ArgumentError, "GPU.gc_threshold=", "negative") { GPU.gc_threshold = -1 }
+assert_raise_with("a gc_threshold that is not an Integer is a TypeError", TypeError, "GPU.gc_threshold=", "String") { GPU.gc_threshold = "1" }
+assert_raise_with("a negative memory_limit is an ArgumentError", ArgumentError, "GPU.memory_limit=", "negative") { GPU.memory_limit = -1 }
+assert_raise_with("a memory_limit of 0 is an ArgumentError", ArgumentError, "GPU.memory_limit=", "above 0") { GPU.memory_limit = 0 }
+assert_raise_with("a memory_limit that is not an Integer is a TypeError", TypeError, "GPU.memory_limit=", "Float") { GPU.memory_limit = 1.5 }
+assert_true("a refused value changes nothing",
+            GPU.memory[:gc_threshold] == default_step && GPU.memory[:limit].nil?, GPU.memory.inspect)
+
 # ---- the C API, through test/capi ----
 if Object.const_defined?(:GPURuntimeTest)
   T = GPURuntimeTest
@@ -1044,6 +1077,210 @@ if Object.const_defined?(:GPURuntimeTest)
     GPU.profile { B.typed(0, [1 << 20, 1 << 28]) }
   end
   assert_true("and the profile has ended", !GPU.profiling?)
+
+  # -- memory and the GC --
+  #
+  # No test machine runs out of device memory the way a Raspberry Pi 5 does,
+  # so GPU.memory_limit stands in for the device: past it, creating a buffer
+  # fails as vkAllocateMemory would, and the runtime does what it does then.
+  #
+  # The tests that count the runtime's GCs need buffers that stay until the
+  # runtime frees them. After GC.start, mruby runs no GC of its own for a
+  # while, so that holds in a normal build. In a build with MRB_GC_STRESS,
+  # mruby runs a full GC at every allocation and frees them first: `lazy` is
+  # then false, and those tests only check that nothing fails and nothing in
+  # use is lost.
+  n = 1 << 16                                   # floats in one buffer: 256 KiB
+  seq = (0...8).to_a
+  fill = lambda { |b| b.write(Array.new(n, 0.0)); b }
+  GPU.gc_threshold = 0
+  GC.start
+  T.sync
+  count0 = GPU.memory[:buffers]
+  3.times { B.floats(8) }
+  200.times { Object.new }
+  lazy = GPU.memory[:buffers] >= count0 + 2
+  puts "NOTE  mruby's own GC frees buffers at once here (MRB_GC_STRESS?): the counts of the runtime's GCs are not tested" unless lazy
+  # What one buffer of n floats counts for. The most of three: a GC of
+  # mruby's that frees something else in between makes it look smaller.
+  kept = []
+  per = (0...3).map do
+    before = GPU.memory[:bytes]
+    kept << B.floats(n)
+    GPU.memory[:bytes] - before
+  end.max
+  assert_true("a buffer counts in GPU.memory", per >= n * 4 && GPU.memory[:buffers] >= 3, "#{per} bytes")
+  kept = nil
+  # What the buffers hold when only those in use are left.
+  settle = lambda do
+    GC.start
+    T.sync
+    GC.start
+    GPU.memory[:bytes]
+  end
+
+  # The retry: unreachable buffers are freed when the limit is reached.
+  base = settle.call
+  GPU.memory_limit = base + 8 * per
+  m0 = GPU.memory
+  most = 0
+  50.times do
+    B.floats(n)
+    most = GPU.memory[:bytes] if GPU.memory[:bytes] > most
+  end
+  m1 = GPU.memory
+  assert_true("50 buffers that nothing keeps fit in a limit of 8: the runtime runs the GC and tries again",
+              !lazy || m1[:gc_retries] > m0[:gc_retries], "#{m0.inspect} -> #{m1.inspect}")
+  assert_true("each of those GCs is counted once", m1[:gc_runs] - m0[:gc_runs] == m1[:gc_retries] - m0[:gc_retries])
+  assert_true("and the buffers never held more than the limit", most <= base + 8 * per, "#{most} > #{base + 8 * per}")
+
+  # Buffers in use are not freed, and their contents stay.
+  kept = (0...4).map { |i| B.floats(8).write(seq.map { |v| v + i }) }
+  r0 = GPU.memory[:gc_retries]
+  50.times { B.floats(n) }
+  assert_true("the GC ran again", !lazy || GPU.memory[:gc_retries] > r0)
+  assert_true("and buffers that are still in use keep their contents",
+              (0...4).all? { |i| kept[i].read == seq.map { |v| (v + i).to_f } })
+  kept = nil
+
+  # Freed buffers that a recorded dispatch uses are released by running the batch.
+  settle.call
+  r0 = GPU.memory[:gc_retries]
+  live = T.inc(B.floats(8).write(seq))
+  20.times { T.inc(B.floats(n)) }
+  assert_true("the batch ran when the freed buffers it used were needed back",
+              (!lazy || GPU.memory[:gc_retries] > r0) && T.pending < 21, "pending #{T.pending}")
+  assert_true("and a buffer of that batch that is still in use has its result",
+              live.read == seq.map { |v| v + 1.0 })
+  prof = GPU.profile { 20.times { T.inc(B.floats(n)) } }
+  assert_true("GPU.profile shows that wait with the reason :memory",
+              prof.waits.any? { |w| w[:reason] == :memory } && prof.table.include?("memory"),
+              prof.waits.map { |w| w[:reason] }.inspect)
+  check_trace("the trace with a :memory wait", prof)
+  live = prof = nil
+
+  # A caller's own buffers survive a GC inside gpu_rt_buffer_create.
+  [true, false].each do |wrap_first|
+    GPU.memory_limit = settle.call + 3 * per
+    2.times { B.floats(n) }
+    r0 = GPU.memory[:gc_retries]
+    pair = B.pair(n, wrap_first)
+    assert_true("a buffer #{wrap_first ? 'wrapped' : 'not yet wrapped'} in the same C call survives the GC that the next creation starts",
+                (!lazy || GPU.memory[:gc_retries] == r0 + 1) && pair[0].read[0, 8] == seq.map { |v| v.to_f } && pair[1].count == n,
+                "retries #{GPU.memory[:gc_retries] - r0}")
+    pair = nil
+  end
+
+  # When the buffers in use fill the limit, the error is raised, after one GC.
+  base = settle.call
+  GPU.memory_limit = base + 8 * per
+  kept = []
+  8.times { kept << B.floats(n) }
+  m0 = GPU.memory
+  assert_raise_message("a buffer that does not fit after the GC either raises GPU::OutOfMemoryError",
+                       GPU::OutOfMemoryError, "creating a buffer of #{n * 4} bytes", "GPU.memory_limit is #{base + 8 * per} bytes",
+                       "bytes are in use by") { B.floats(n) }
+  m1 = GPU.memory
+  assert_true("after exactly one GC", m1[:gc_retries] == m0[:gc_retries] + 1, "#{m0.inspect} -> #{m1.inspect}")
+  assert_true("the buffers in use are all still there",
+              kept.all? { |b| b.count == n } && m1[:bytes] >= 8 * per && m1[:buffers] >= 8, m1.inspect)
+  kept.clear
+  assert_true("and once they are dropped, the next buffer fits without GC.start", B.floats(n).count == n)
+  assert_raise("a buffer larger than the limit is refused", GPU::OutOfMemoryError) { B.floats(16 * n) }
+
+  # While the GC is disabled the runtime starts none, and counts none.
+  base = settle.call
+  GPU.memory_limit = base + 4 * per
+  m0 = GPU.memory
+  GC.disable
+  raised = begin
+    10.times { B.floats(n) }
+    false
+  rescue GPU::OutOfMemoryError
+    true
+  end
+  m1 = GPU.memory
+  GC.enable
+  assert_true("with GC.disable, unreachable buffers fill the limit and the error is raised", raised)
+  assert_true("and no GC is counted, because none ran",
+              m1[:gc_runs] == m0[:gc_runs] && m1[:gc_retries] == m0[:gc_retries], "#{m0.inspect} -> #{m1.inspect}")
+  assert_true("after GC.enable the next buffer fits again", B.floats(n).count == n)
+  GPU.memory_limit = nil
+
+  # The early GC: no limit and no failure, only the threshold.
+  base = settle.call
+  GPU.gc_threshold = 4 * per
+  m0 = GPU.memory
+  most = 0
+  kept = (0...4).map { |i| B.floats(8).write(seq.map { |v| v * 2 + i }) }
+  small = GPU.memory[:bytes] - base
+  40.times do
+    B.floats(n)
+    most = GPU.memory[:bytes] if GPU.memory[:bytes] > most
+  end
+  m1 = GPU.memory
+  assert_true("with a gc_threshold of 4 buffers, 40 buffers that nothing keeps start the GC several times",
+              !lazy || m1[:gc_runs] - m0[:gc_runs] >= 5, "#{m1[:gc_runs] - m0[:gc_runs]} GCs")
+  assert_true("no allocation failed", m1[:gc_retries] == m0[:gc_retries])
+  assert_true("the buffers never grew by more than the threshold",
+              most <= base + small + 4 * per, "#{most - base} > #{small + 4 * per}")
+  assert_true("and buffers in use keep their contents",
+              (0...4).all? { |i| kept[i].read == seq.map { |v| (v * 2 + i).to_f } })
+  kept = nil
+  settle.call
+  r0 = GPU.memory[:gc_runs]
+  prof = GPU.profile { 12.times { T.inc(B.floats(n)) } }
+  assert_true("an early GC runs the batch too, when the freed buffers that wait for it hold a threshold's worth",
+              !lazy || (GPU.memory[:gc_runs] > r0 && prof.waits.any? { |w| w[:reason] == :memory }),
+              prof.waits.map { |w| w[:reason] }.inspect)
+  prof = nil
+  settle.call
+  r0 = GPU.memory[:gc_runs]
+  kept = (0...40).map { fill.call(B.floats(n)) }
+  runs = GPU.memory[:gc_runs] - r0
+  assert_true("buffers that are all kept start a GC each time they have grown by the threshold, and stay",
+              (!lazy || runs >= 5) && runs <= 10 && kept.all? { |b| b.read[n - 1] == 0.0 }, "#{runs} GCs")
+  kept = nil
+
+  # Buffers that are large next to the threshold: the step grows to four of
+  # them, so not every creation starts a GC, and a batch is not cut short for
+  # the few temporaries in it.
+  settle.call
+  GPU.gc_threshold = per                      # one buffer
+  x4 = B.floats(n).write(Array.new(n, 1.0))
+  r0 = GPU.memory[:gc_runs]
+  most = 0
+  last = nil
+  prof = GPU.profile do
+    20.times do
+      last = T.axpy(T.axpy(T.axpy(T.axpy(x4, x4, 1.0), x4, 1.0), x4, 1.0), x4, 1.0)   # four temporaries, one batch
+      most = GPU.memory[:bytes] if GPU.memory[:bytes] > most
+      last.read
+    end
+  end
+  runs = GPU.memory[:gc_runs] - r0
+  assert_true("with buffers as large as the threshold, at most one creation in four starts a GC",
+              runs <= 20 && (!lazy || runs >= 10), "#{runs} GCs for 80 creations")
+  assert_true("no batch is cut short: 20 waits of 4 dispatches, none for :memory",
+              prof.waits.map { |w| [w[:reason], w[:dispatches]] } == [[:buffer, 4]] * 20,
+              prof.waits.map { |w| [w[:reason], w[:dispatches]] }.inspect)
+  assert_true("the buffers stay within a few of them", most <= settle.call + 12 * per, "#{most} bytes")
+  assert_true("and the results are right", last.read[n - 1] == 5.0, last.read[n - 1].inspect)
+  x4 = last = prof = nil
+
+  GPU.gc_threshold = 0
+  settle.call
+  r0 = GPU.memory[:gc_runs]
+  40.times { B.floats(n) }
+  assert_true("with gc_threshold 0 the runtime starts no GC while memory lasts", GPU.memory[:gc_runs] == r0)
+  GPU.gc_threshold = nil
+  GC.start
+
+  # A size that would wrap when it is rounded up to whole words.
+  assert_raise_message("a buffer of 2**64 - 1 bytes is an ArgumentError, not 4 bytes of memory",
+                       ArgumentError, "gpu_rt_buffer_create", "more bytes than a buffer can have") do
+    B.typed(1, [4294967295, 641, 6700417])
+  end
 else
   puts
   puts "SKIP the C API tests: this mruby was built without test/capi (see the top of this file)"
