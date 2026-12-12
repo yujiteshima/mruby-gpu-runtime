@@ -79,6 +79,25 @@ env:
   GLSLANG_VERSION: '16.6.0'
   GLSLANG_SHA256: 2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce
 
+  # The core: the C files, relative to the repository root and separated by
+  # spaces, that must build with no mruby header and no Spinel header
+  # (docs/spinel.md in mruby-gpu-runtime). The "Build the core alone" job
+  # compiles each of them with -Wall -Werror and no mruby include path, so a
+  # core file that includes mruby.h fails there. The include path is the
+  # directories of the matched files. It fails if a pattern matches nothing.
+  #
+  # Leave it empty (CORE_SOURCES: '') when the gem has no core yet.
+  CORE_SOURCES: src/core/*.c
+
+  # Libraries the core links against, separated by spaces, without -l. When
+  # set, the job also links the core's objects with an empty main() and these
+  # libraries, so the core must need nothing from the binding either. Here,
+  # the Vulkan loader.
+  #
+  # Leave it empty (CORE_LIBRARIES: '') for a core that needs another gem's
+  # core to link.
+  CORE_LIBRARIES: vulkan
+
   # Gems that build on this one. Each line adds one suite, which builds those
   # gems on top of this checkout and runs their tests, so a change here that
   # breaks them shows up before it is merged. The format of a line is:
@@ -95,6 +114,8 @@ env:
   DOWNSTREAM: |
     narray test/narray_test.rb yujiteshima/mruby-gpu-narray@main
     kernel test/kernel_test.rb yujiteshima/mruby-gpu-narray@main yujiteshima/mruby-gpu-kernel@main
+    image test/image_test.rb yujiteshima/mruby-gpu-narray@main yujiteshima/mruby-gpu-image@main
+    camera test/camera_test.rb yujiteshima/mruby-gpu-narray@main yujiteshima/mruby-gpu-camera@main
 # ---- End of inputs ----
 
 jobs:
@@ -241,6 +262,70 @@ jobs:
           done
           echo "spirv-val ($SPIRV_TARGET_ENV): $count modules, $failed rejected" >> "$GITHUB_STEP_SUMMARY"
           [ "$failed" -eq 0 ]
+
+  # The core is plain C (CORE_SOURCES). This job builds it with nothing of
+  # mruby: each file compiles with -Wall -Werror and no mruby include path,
+  # with gcc and with clang, and with CORE_LIBRARIES the objects link into a
+  # program by themselves.
+  core:
+    name: Build the core alone (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Vulkan headers
+        if: env.CORE_SOURCES != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libvulkan-dev
+          "$CC" --version | head -1
+
+      - name: Compile each file
+        if: env.CORE_SOURCES != ''
+        shell: bash
+        run: |
+          # Split the input into patterns without expanding them yet, so a
+          # pattern that matches nothing is noticed.
+          set -f; patterns=($CORE_SOURCES); set +f
+          files=()
+          for pattern in "${patterns[@]}"; do
+            matched=$(compgen -G "$pattern" || true)
+            if [ -z "$matched" ]; then
+              echo "::error::CORE_SOURCES: no file matches $pattern"
+              exit 1
+            fi
+            while IFS= read -r file; do files+=("$file"); done <<< "$matched"
+          done
+          includes=$(for file in "${files[@]}"; do dirname "$file"; done | sort -u | sed 's/^/-I/')
+          mkdir -p "$RUNNER_TEMP/core"
+          failed=0
+          for file in "${files[@]}"; do
+            object="$RUNNER_TEMP/core/$(echo "$file" | tr / _).o"
+            if "$CC" -std=gnu99 -O2 -Wall -Werror $includes -c "$file" -o "$object"; then
+              echo "compiled: $file"
+            else
+              echo "::error file=$file::$file does not build alone with $CC -Wall -Werror"
+              failed=$((failed + 1))
+            fi
+          done
+          echo "The core alone, $CC: ${#files[@]} files, $failed failed" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+
+      - name: Link the objects with an empty main()
+        if: env.CORE_SOURCES != '' && env.CORE_LIBRARIES != ''
+        shell: bash
+        run: |
+          echo 'int main(void) { return 0; }' > "$RUNNER_TEMP/core-main.c"
+          libraries=$(for library in $CORE_LIBRARIES; do echo "-l$library"; done)
+          "$CC" "$RUNNER_TEMP/core-main.c" "$RUNNER_TEMP"/core/*.o $libraries -o "$RUNNER_TEMP/core-alone"
+          echo "linked: the core with $libraries"
 
   test:
     name: ${{ matrix.suite.name }} (mruby ${{ matrix.mruby }}, ${{ matrix.os }})

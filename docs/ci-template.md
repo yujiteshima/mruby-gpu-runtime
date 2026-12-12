@@ -20,7 +20,10 @@ Every suite runs on every mruby version and runner. Each job:
 
 The job summary shows the test counts of each job.
 
-One more job, `Check the SPIR-V`, runs once, not per suite. It makes the SPIR-V the repository ships (`SPIRV_FILES`) again from the shader sources (`SHADER_BUILD`), with a fixed glslang release, and fails if the result differs from what is committed. Then it runs `spirv-val` on that SPIR-V and fails if a module is rejected.
+Two more jobs run once, not per suite:
+
+- `Check the SPIR-V` makes the SPIR-V the repository ships (`SPIRV_FILES`) again from the shader sources (`SHADER_BUILD`), with a fixed glslang release, and fails if the result differs from what is committed. Then it runs `spirv-val` on that SPIR-V and fails if a module is rejected.
+- `Build the core alone` compiles the gem's core (`CORE_SOURCES`) with gcc and with clang, with `-Wall -Werror` and no mruby include path, and links it by itself (`CORE_LIBRARIES`).
 
 ## How to copy it
 
@@ -38,7 +41,9 @@ One more job, `Check the SPIR-V`, runs once, not per suite. It makes the SPIR-V 
    | `SHADER_BUILD` | a command that writes the files of `SPIRV_FILES` from the shader sources | `make -C test/capi/shader` |
    | `GLSLANG_VERSION` | the glslang release that `SHADER_BUILD` runs with | `'16.6.0'` |
    | `GLSLANG_SHA256` | the sha256 of that release's Linux x86_64 tarball | `2c34071f…191ce` |
-   | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray and mruby-gpu-kernel |
+   | `CORE_SOURCES` | the C files of your core, which must build with nothing of mruby | `src/core/*.c` |
+   | `CORE_LIBRARIES` | the libraries your core links against, without `-l` | `vulkan` |
+   | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
 3. Nothing else needs to change. The matrix of mruby versions and runners is in the `test` job, if you need a different one.
 
@@ -117,6 +122,23 @@ ruby -e 'STDOUT.binmode; STDOUT.write(ARGF.read.scan(/0x\h{8}/).map(&:hex).pack(
 spirv-val --target-env vulkan1.1 /tmp/inc.spv
 ```
 
+### `CORE_SOURCES` and `CORE_LIBRARIES`
+
+A gem that has both forms, for mruby and for Spinel (`docs/spinel.md`), keeps the C they share in a core: `src/core/*.c`, which includes no mruby header and no Spinel header. mruby builds the core with the rest of the gem, so the suites alone would not notice a core file that includes `mruby.h`. The `Build the core alone` job does:
+
+- It compiles each file of `CORE_SOURCES` by itself with `-std=gnu99 -O2 -Wall -Werror`, once with gcc and once with clang. The include path is the directories of the matched files, and nothing else: no mruby, no `include/`. A pattern that matches nothing fails the job.
+- With `CORE_LIBRARIES` set, it links the objects and an empty `main()` with those libraries. Every function the core calls must then be in the core or in the libraries, so the core needs nothing from the binding.
+
+This repository uses `CORE_SOURCES: src/core/*.c` and `CORE_LIBRARIES: vulkan`. A core that needs another gem's core to link sets `CORE_LIBRARIES: ''`, and a gem with no core yet sets `CORE_SOURCES: ''`, which skips the job's steps.
+
+To run the same check on your machine (on macOS, add `-I/opt/homebrew/include` and `-L/opt/homebrew/lib`):
+
+```sh
+for f in src/core/*.c; do cc -std=gnu99 -O2 -Wall -Werror -Isrc/core -c "$f" -o "/tmp/$(basename "$f" .c).o"; done
+echo 'int main(void) { return 0; }' > /tmp/core-main.c
+cc /tmp/core-main.c /tmp/gpu_*.o -lvulkan -o /tmp/core-alone
+```
+
 ### `DOWNSTREAM`
 
 Each line adds one suite. A suite builds other gems on top of your checkout and runs their tests, so a change that breaks them shows up in your pull request, before it is merged.
@@ -136,7 +158,11 @@ This repository uses:
 DOWNSTREAM: |
   narray test/narray_test.rb yujiteshima/mruby-gpu-narray@main
   kernel test/kernel_test.rb yujiteshima/mruby-gpu-narray@main yujiteshima/mruby-gpu-kernel@main
+  image test/image_test.rb yujiteshima/mruby-gpu-narray@main yujiteshima/mruby-gpu-image@main
+  camera test/camera_test.rb yujiteshima/mruby-gpu-narray@main yujiteshima/mruby-gpu-camera@main
 ```
+
+A downstream suite builds the repositories on its line and nothing inside them, so a test-only gem of a downstream repository is not built. mruby-gpu-camera's tests that need its `test/capi` print a `SKIP` line in the `camera` suite and are not run there; its own CI runs them.
 
 A gem that nothing builds on yet sets `DOWNSTREAM: ''`. Then only its own tests run.
 
