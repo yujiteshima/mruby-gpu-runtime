@@ -287,6 +287,10 @@ assert_raise_with("an empty name -> ArgumentError", ArgumentError, "name") { GPU
 assert_raise_with("an index past the last device -> ArgumentError", ArgumentError,
                   devices.size.to_s, last[:name]) { GPU.device = devices.size }
 assert_raise_with("a negative index -> ArgumentError", ArgumentError, "-1") { GPU.device = -1 }
+if (1 << 32).is_a?(Integer) && (1 << 32) > 0
+  assert_raise_with("an index past 32 bits -> ArgumentError, and not a device it wraps to",
+                    ArgumentError, "4294967296") { GPU.device = 1 << 32 }
+end
 assert_raise_with("neither an index nor a name -> TypeError", TypeError, "Symbol") { GPU.device = :gpu }
 assert_true("a device is chosen by index", (GPU.device = last[:index]) == last[:index])
 assert_true("a device is chosen by its name", (GPU.device = devices[0][:name]) == devices[0][:name])
@@ -486,6 +490,18 @@ GPU.memory_limit = 1 << 30
 assert_true("GPU.memory_limit= sets the limit", GPU.memory[:limit] == 1 << 30)
 GPU.memory_limit = nil
 assert_true("nil is no limit again", GPU.memory[:limit].nil?)
+big = 5 << 30   # past 32 bits: not an Integer where mruby's Integer has 32 bits
+if big.is_a?(Integer) && big > 0
+  GPU.memory_limit = big
+  GPU.gc_threshold = big
+  GPU.pool_limit = big
+  assert_true("a limit past 32 bits stays as it is",
+              GPU.memory[:limit] == big && GPU.memory[:gc_threshold] == big &&
+              GPU.memory[:pool_limit] == big, GPU.memory.inspect)
+  GPU.memory_limit = nil
+  GPU.gc_threshold = nil
+  GPU.pool_limit = nil
+end
 assert_raise_with("a negative gc_threshold is an ArgumentError", ArgumentError, "GPU.gc_threshold=", "negative") { GPU.gc_threshold = -1 }
 assert_raise_with("a gc_threshold that is not an Integer is a TypeError", TypeError, "GPU.gc_threshold=", "String") { GPU.gc_threshold = "1" }
 assert_raise_with("a negative memory_limit is an ArgumentError", ArgumentError, "GPU.memory_limit=", "negative") { GPU.memory_limit = -1 }
@@ -550,6 +566,41 @@ if Object.const_defined?(:GPURuntimeTest)
       assert_true("gpu_rt_require names the calling file without its directory",
                   e.message.start_with?("capi_test.c needs "), e.message.inspect)
     end
+  end
+
+  # -- two states --
+  #
+  # A program may open more than one mrb_state. Closing one runs every gem's
+  # final function for it, and the runtime's must leave the states still open
+  # as they were: the GC that the runtime starts when a buffer does not fit,
+  # and the profiler. These come first among the C API tests because closing a
+  # state also shuts the device down, as the runtime has always done: this
+  # state must not hold anything on it yet. Closing a state also forgets the
+  # device chosen, so a device that this script chose is chosen again.
+  GC.start
+  held = { buffers: GPU.memory[:buffers], pipelines: T.pipeline_count, pending: T.pending }
+  if held.values.all? { |v| v == 0 }
+    T.open_and_close_state
+    GPU.device = expected[:index] if default_fails
+    GPU.gc_threshold = 0
+    GPU.memory_limit = 4 << 20
+    begin
+      64.times { B.floats(1 << 16) }   # 256 KiB each, and one in use at a time
+      ok("after another state is closed, the runtime still runs the GC when a buffer does not fit")
+    rescue GPU::OutOfMemoryError => e
+      ng("after another state is closed, the runtime still runs the GC when a buffer does not fit",
+         "#{e.message} #{GPU.memory.inspect}")
+    ensure
+      GPU.memory_limit = nil
+      GPU.gc_threshold = nil
+    end
+    prof = GPU.profile { a = B.floats(256); T.inc(a); a.read }
+    assert_true("and GPU.profile still records what runs",
+                prof.is_a?(GPU::Profile) && prof.dispatches.map { |x| x[:label] } == ["inc"],
+                prof.inspect)
+  else
+    ng("after another state is closed, the runtime still runs the GC when a buffer does not fit",
+       "this state holds #{held.inspect} on the device, so another state is not closed")
   end
 
   # -- context --

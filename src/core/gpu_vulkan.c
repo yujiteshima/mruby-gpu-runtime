@@ -5,101 +5,72 @@
  * What stayed behind in narray is its own table of built-in pipelines: the
  * runtime makes the layout a gem describes, and does not know which shaders
  * use it.
+ *
+ * Core code (gpu_core.h): a failure is recorded in the last-error record and
+ * returned as -1 or NULL, never raised.
  */
-#include "gpu_internal.h"
-#include <mruby/error.h>
-#include <mruby/string.h>
+#include "gpu_core_internal.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 GpuCtx g_ctx = {0};
 
-/* ---- Error handling ----
+/* ---- The profiler's hooks (gpu_core_internal.h) ----
  *
- * The Vulkan SDK ships vk_enum_string_helper.h for this, but relying on it
- * would add an SDK dependency to a gem whose only link dependency is the
- * loader, so the handful of codes that can actually reach us live here. */
-const char *gpu_result_name(VkResult r) {
-  switch (r) {
-    case VK_SUCCESS:                      return "success";
-    case VK_NOT_READY:                    return "not ready";
-    case VK_TIMEOUT:                      return "timeout";
-    case VK_INCOMPLETE:                   return "incomplete";
-    case VK_ERROR_OUT_OF_HOST_MEMORY:     return "out of host memory";
-    case VK_ERROR_OUT_OF_DEVICE_MEMORY:   return "out of device memory";
-    case VK_ERROR_INITIALIZATION_FAILED:  return "initialization failed";
-    case VK_ERROR_DEVICE_LOST:            return "device lost";
-    case VK_ERROR_MEMORY_MAP_FAILED:      return "memory map failed";
-    case VK_ERROR_LAYER_NOT_PRESENT:      return "layer not present";
-    case VK_ERROR_EXTENSION_NOT_PRESENT:  return "extension not present";
-    case VK_ERROR_FEATURE_NOT_PRESENT:    return "feature not present";
-    case VK_ERROR_INCOMPATIBLE_DRIVER:    return "incompatible driver";
-    case VK_ERROR_TOO_MANY_OBJECTS:       return "too many objects";
-    case VK_ERROR_FRAGMENTED_POOL:        return "descriptor pool fragmented";
-    case VK_ERROR_UNKNOWN:                return "unknown error";
-    default: break;
+ * With none registered, the core calls hooks that do nothing. The binding sets
+ * gpu_profiling, and may set it with no hooks there (a state closed, another
+ * binding): a profile then records nothing, and the core calls nothing
+ * through NULL. Testing for NULL where the hooks are called instead would
+ * cost every dispatch a test, also with no profile running. */
+
+static void no_batch_begin(VkCommandBuffer cmd) { (void)cmd; }
+static int  no_batch_full(void) { return 0; }
+static void no_dispatch(VkCommandBuffer cmd, uint32_t index, const char *label,
+                        uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                        uint64_t record_start) {
+  (void)cmd; (void)index; (void)label; (void)group_x; (void)group_y; (void)group_z;
+  (void)record_start;
+}
+static void no_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, int ok) {
+  (void)why; (void)start; (void)end; (void)ok;
+}
+static void no_transfer(VkDeviceSize bytes, uint64_t start, uint64_t end) {
+  (void)bytes; (void)start; (void)end;
+}
+static void no_shutdown(void) {}
+
+static const gpu_core_profiler no_profiler = {
+  no_batch_begin, no_batch_full, no_dispatch, no_batch_done, no_transfer, no_shutdown,
+};
+
+const gpu_core_profiler *gpu_profiler = &no_profiler;
+int gpu_profiling = 0;
+
+void gpu_core_set_profiler(const gpu_core_profiler *profiler) {
+  if (!profiler || !profiler->batch_begin || !profiler->batch_full || !profiler->dispatch ||
+      !profiler->batch_done || !profiler->transfer || !profiler->shutdown) {
+    profiler = &no_profiler;
+    gpu_profiling = 0;
   }
-  /* Results newer than Vulkan 1.0, by value: an older SDK header may not
-   * name them, and a newer driver may still return them. */
-  switch ((int)r) {
-    case -11:         return "format not supported";      /* VK_ERROR_FORMAT_NOT_SUPPORTED */
-    case -1000012000: return "invalid shader";            /* VK_ERROR_INVALID_SHADER_NV */
-    case -1000069000: return "out of pool memory";        /* VK_ERROR_OUT_OF_POOL_MEMORY */
-    case -1000161000: return "fragmentation";             /* VK_ERROR_FRAGMENTATION */
-    default:          return "unrecognised VkResult";
-  }
+  gpu_profiler = profiler;
 }
 
-/* Which exception class a VkResult stands for. Listed by value for the same
- * reason as above. Anything not listed is GPU::Error itself, unless the
- * caller knows more (gpu_fail during initialisation, gpu_rt_pipeline_create). */
-gpu_rt_error_kind gpu_result_kind(VkResult r) {
-  switch ((int)r) {
-    case -1:          /* VK_ERROR_OUT_OF_HOST_MEMORY */
-    case -2:          /* VK_ERROR_OUT_OF_DEVICE_MEMORY */
-    case -5:          /* VK_ERROR_MEMORY_MAP_FAILED: no address space left to map into */
-    case -10:         /* VK_ERROR_TOO_MANY_OBJECTS: e.g. more allocations than the device allows */
-    case -12:         /* VK_ERROR_FRAGMENTED_POOL */
-    case -1000069000: /* VK_ERROR_OUT_OF_POOL_MEMORY */
-    case -1000161000: /* VK_ERROR_FRAGMENTATION */
-      return GPU_RT_ERROR_OUT_OF_MEMORY;
-    case -3:          /* VK_ERROR_INITIALIZATION_FAILED */
-    case -4:          /* VK_ERROR_DEVICE_LOST */
-    case -9:          /* VK_ERROR_INCOMPATIBLE_DRIVER: no driver for the Vulkan asked for */
-      return GPU_RT_ERROR_DEVICE;
-    case -6:          /* VK_ERROR_LAYER_NOT_PRESENT */
-    case -7:          /* VK_ERROR_EXTENSION_NOT_PRESENT */
-    case -8:          /* VK_ERROR_FEATURE_NOT_PRESENT */
-    case -11:         /* VK_ERROR_FORMAT_NOT_SUPPORTED */
-      return GPU_RT_ERROR_UNSUPPORTED;
-    case -1000012000: /* VK_ERROR_INVALID_SHADER_NV */
-      return GPU_RT_ERROR_COMPILE;
-    default:
-      return GPU_RT_ERROR_GENERIC;
-  }
-}
+/* macOS counts CLOCK_MONOTONIC in whole microseconds, and its
+ * CLOCK_MONOTONIC_RAW in nanoseconds. Linux counts both in nanoseconds, and
+ * only CLOCK_MONOTONIC follows the same rate as the rest of the system. */
+#ifdef __APPLE__
+#define GPU_PROFILE_CLOCK CLOCK_MONOTONIC_RAW
+#else
+#define GPU_PROFILE_CLOCK CLOCK_MONOTONIC
+#endif
 
-void gpu_fail(mrb_state *mrb, VkResult r, const char *call, const char *operation) {
-  gpu_rt_error_kind kind = gpu_result_kind(r);
-  /* Before the context is ready the callers are gpu_init and the listing of
-   * devices (GPU.devices, GPU.device=), and whatever stops them leaves the
-   * process without a device. */
-  if (!g_ctx.initialized) {
-    if (kind == GPU_RT_ERROR_GENERIC) kind = GPU_RT_ERROR_DEVICE;
-    if (!operation) operation = "starting the GPU";
-  }
-  struct RClass *c = gpu_rt_error_class(mrb, kind);
-  if (operation) {
-    mrb_raisef(mrb, c, "%s: %s failed: %s (VkResult %d)",
-               operation, call, gpu_result_name(r), (int)r);
-  }
-  mrb_raisef(mrb, c, "%s failed: %s (VkResult %d)", call, gpu_result_name(r), (int)r);
-}
-
-void gpu_check(mrb_state *mrb, VkResult r, const char *call) {
-  if (r == VK_SUCCESS) return;
-  gpu_fail(mrb, r, call, NULL);
+uint64_t gpu_profile_now(void) {
+  struct timespec ts;
+  clock_gettime(GPU_PROFILE_CLOCK, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 /* Portability (MoltenVK on macOS) support. Absent on the Raspberry Pi's native
@@ -182,7 +153,7 @@ GpuLayout *gpu_layout_get(uint32_t storage_buffers, uint32_t uniform_buffers,
   *result = VK_ERROR_OUT_OF_HOST_MEMORY;
   if (count > UINT32_MAX / sizeof(VkWriteDescriptorSet)) return NULL;
 
-  /* The scratch arrays dispatch_pipeline fills for one set. Grown here so
+  /* The scratch arrays gpu_dispatch_pipeline fills for one set. Grown here so
    * that a dispatch never allocates. */
   if (count > g_ctx.set_cap) {
     VkDescriptorBufferInfo *infos = realloc(g_ctx.set_infos, count * sizeof(*infos));
@@ -312,7 +283,7 @@ VkResult gpu_create_pipeline(const uint32_t *code, size_t size, const GpuLayout 
  * A dispatch is no longer a round trip. It is recorded into one long-lived
  * command buffer, followed by a memory barrier so the next dispatch sees its
  * writes, and nothing is submitted until the host actually needs a result:
- * a host read or write of a buffer the batch touches (map_buffer), a
+ * a host read or write of a buffer the batch touches (gpu_core_buffer_map), a
  * descriptor pool that has run dry, an explicit GPU.sync, or shutdown. Then
  * gpu_flush ends the command buffer, submits it once, waits once, and resets
  * the pool for the next batch.
@@ -323,11 +294,12 @@ VkResult gpu_create_pipeline(const uint32_t *code, size_t size, const GpuLayout 
  * behaviour, kept so the two can be measured against each other.
  *
  * A buffer remembers the epoch (batch number) it was last bound in. That is
- * how map_buffer knows whether a flush is due, and how the GC finalizer knows
- * a buffer must outlive its Ruby owner until the batch has run. */
+ * how gpu_core_buffer_map knows whether a flush is due, and how the GC
+ * finalizer (gpu_core_buffer_release) knows a buffer must outlive its Ruby
+ * owner until the batch has run. */
 
-static void batch_begin(mrb_state *mrb, const char *op) {
-  if (g_ctx.batch_recording) return;
+static long batch_begin(const char *op) {
+  if (g_ctx.batch_recording) return 0;
   VkCommandBufferBeginInfo begin = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
@@ -335,9 +307,10 @@ static void batch_begin(mrb_state *mrb, const char *op) {
   /* The pool was created with RESET_COMMAND_BUFFER_BIT, so beginning a
    * command buffer that has already been submitted resets it implicitly. */
   VkResult r = vkBeginCommandBuffer(g_ctx.batch_cmd, &begin);
-  if (r != VK_SUCCESS) gpu_fail(mrb, r, "vkBeginCommandBuffer", op);
+  if (r != VK_SUCCESS) return gpu_fail_vk(r, "vkBeginCommandBuffer", op);
   g_ctx.batch_recording = 1;
-  if (gpu_profiling) gpu_profile_batch_begin(g_ctx.batch_cmd);
+  if (gpu_profiling) gpu_profiler->batch_begin(g_ctx.batch_cmd);
+  return 0;
 }
 
 /* A descriptor pool for GPU_MAX_DESC_SETS sets and the given number of
@@ -361,12 +334,13 @@ static VkResult create_desc_pool(uint32_t storage, uint32_t uniform, VkDescripto
  * flushed a little early: the sets it held are released by the reset. A pool
  * that is too small for the layouts created since it was made is replaced
  * first, which also needs the batch to have run. */
-static VkDescriptorSet alloc_desc_set(mrb_state *mrb, const GpuLayout *layout, const char *op) {
+static long alloc_desc_set(const GpuLayout *layout, const char *op, VkDescriptorSet *out) {
   if (g_ctx.pool_storage < g_ctx.want_storage || g_ctx.pool_uniform < g_ctx.want_uniform) {
-    gpu_flush(mrb, GPU_FLUSH_DESC_SETS);   /* the recorded dispatches use sets of the old pool */
+    /* The recorded dispatches use sets of the old pool. */
+    if (gpu_flush(GPU_FLUSH_DESC_SETS) != 0) return -1;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkResult pr = create_desc_pool(g_ctx.want_storage, g_ctx.want_uniform, &pool);
-    if (pr != VK_SUCCESS) gpu_fail(mrb, pr, "vkCreateDescriptorPool", op);
+    if (pr != VK_SUCCESS) return gpu_fail_vk(pr, "vkCreateDescriptorPool", op);
     vkDestroyDescriptorPool(g_ctx.device, g_ctx.desc_pool, NULL);
     g_ctx.desc_pool = pool;
     g_ctx.pool_storage = g_ctx.want_storage;
@@ -375,7 +349,7 @@ static VkDescriptorSet alloc_desc_set(mrb_state *mrb, const GpuLayout *layout, c
   if (g_ctx.batch_sets >= GPU_MAX_DESC_SETS ||
       layout->storage_buffers > g_ctx.pool_storage - g_ctx.batch_storage ||
       layout->uniform_buffers > g_ctx.pool_uniform - g_ctx.batch_uniform) {
-    gpu_flush(mrb, GPU_FLUSH_DESC_SETS);
+    if (gpu_flush(GPU_FLUSH_DESC_SETS) != 0) return -1;
   }
   VkDescriptorSetAllocateInfo dsai = {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -391,18 +365,19 @@ static VkDescriptorSet alloc_desc_set(mrb_state *mrb, const GpuLayout *layout, c
 #endif
   ) {
     /* Our count and the driver's disagree; a flush resets the pool either way. */
-    gpu_flush(mrb, GPU_FLUSH_DESC_SETS);
+    if (gpu_flush(GPU_FLUSH_DESC_SETS) != 0) return -1;
     r = vkAllocateDescriptorSets(g_ctx.device, &dsai, &set);
   }
-  if (r != VK_SUCCESS) gpu_fail(mrb, r, "vkAllocateDescriptorSets", op);
+  if (r != VK_SUCCESS) return gpu_fail_vk(r, "vkAllocateDescriptorSets", op);
   g_ctx.batch_sets++;
   g_ctx.batch_storage += layout->storage_buffers;
   g_ctx.batch_uniform += layout->uniform_buffers;
-  return set;
+  *out = set;
+  return 0;
 }
 
-void dispatch_pipeline(
-    mrb_state *mrb, VkPipeline pipeline, const GpuLayout *layout,
+long gpu_dispatch_pipeline(
+    VkPipeline pipeline, const GpuLayout *layout,
     GpuBuffer **bufs, GpuBuffer **uniforms,
     const void *push_data, uint32_t push_size,
     uint32_t group_x, uint32_t group_y, uint32_t group_z,
@@ -417,16 +392,16 @@ void dispatch_pipeline(
    * a hardware register can clamp or fault instead. Reject it here rather than
    * let the answer depend on which GPU the code lands on. */
   if (group_x > g_ctx.max_workgroups) {
-    /* Widened to mrb_int first: the element count overflows uint32_t on
+    /* Widened to 64 bits first: the element count overflows uint32_t on
      * devices that report a workgroup limit in the billions. */
-    mrb_raisef(mrb, E_ARGUMENT_ERROR,
-      "array too large for one dispatch: %i workgroups needed, device allows %i "
-      "(about %i elements)",
-      (mrb_int)group_x, (mrb_int)g_ctx.max_workgroups,
-      (mrb_int)g_ctx.max_workgroups * 256);
+    return gpu_core_fail(GPU_CORE_ARGUMENT,
+      "array too large for one dispatch: %lld workgroups needed, device allows %lld "
+      "(about %lld elements)",
+      (long long)group_x, (long long)g_ctx.max_workgroups,
+      (long long)g_ctx.max_workgroups * 256);
   }
   if (pipeline == VK_NULL_HANDLE) {
-    GPU_RAISE(mrb, GPU_RT_ERROR_GENERIC, "dispatch of a pipeline that was never created");
+    return gpu_core_fail(GPU_CORE_ERROR, "dispatch of a pipeline that was never created");
   }
   const uint32_t num_storage = layout->storage_buffers;
   const uint32_t num_buffers = num_storage + layout->uniform_buffers;
@@ -438,18 +413,21 @@ void dispatch_pipeline(
     uint32_t first = g_ctx.batch_push_bytes ? g_ctx.batch_push_first : block;
     /* Where this block would end, counted as in the comment at the macro. */
     uint64_t end = (uint64_t)g_ctx.batch_push_bytes + block - first + block;
-    if (end > GPU_BATCH_PUSH_BYTES) gpu_flush(mrb, GPU_FLUSH_PUSH_CONSTANTS);
+    if (end > GPU_BATCH_PUSH_BYTES && gpu_flush(GPU_FLUSH_PUSH_CONSTANTS) != 0) return -1;
   }
   /* And within the profiler's timestamp queries (GPU_PROFILE_QUERIES), which
    * the descriptor sets below always run out before. */
-  if (gpu_profiling && gpu_profile_batch_full()) gpu_flush(mrb, GPU_FLUSH_QUERIES);
+  if (gpu_profiling && gpu_profiler->batch_full() && gpu_flush(GPU_FLUSH_QUERIES) != 0) {
+    return -1;
+  }
 
   /* What a Vulkan failure below is reported under: the same prefix as the
-   * checks in gpu_rt_dispatch. */
+   * checks in gpu_core_dispatch. */
   char op[96];
   snprintf(op, sizeof(op), "gpu_rt_dispatch(%s)", label ? label : "unnamed");
 
-  VkDescriptorSet desc_set = alloc_desc_set(mrb, layout, op);
+  VkDescriptorSet desc_set = VK_NULL_HANDLE;
+  if (alloc_desc_set(layout, op, &desc_set) != 0) return -1;
 
   /* One write per binding: storage buffers first, then uniform buffers. The
    * arrays are as wide as the widest layout (gpu_layout_get). */
@@ -470,7 +448,7 @@ void dispatch_pipeline(
   }
   vkUpdateDescriptorSets(g_ctx.device, num_buffers, writes, 0, NULL);
 
-  batch_begin(mrb, op);
+  if (batch_begin(op) != 0) return -1;
   VkCommandBuffer cmd = g_ctx.batch_cmd;
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -495,8 +473,8 @@ void dispatch_pipeline(
   }
   vkCmdDispatch(cmd, group_x, group_y, group_z);
   if (gpu_profiling) {
-    gpu_profile_dispatch(cmd, g_ctx.batch_dispatches, label, group_x, group_y, group_z,
-                         record_start);
+    gpu_profiler->dispatch(cmd, g_ctx.batch_dispatches, label, group_x, group_y, group_z,
+                           record_start);
   }
   if (push_size > 0) {
     /* After a flush above, or in alloc_desc_set, both numbers are 0 again. */
@@ -521,22 +499,23 @@ void dispatch_pipeline(
   for (uint32_t i = num_storage; i < num_buffers; i++) uniforms[i - num_storage]->epoch = g_ctx.epoch;
   g_ctx.batch_dispatches++;
 
-  if (g_ctx.eager) gpu_flush(mrb, GPU_FLUSH_EAGER);
+  if (g_ctx.eager) return gpu_flush(GPU_FLUSH_EAGER);
+  return 0;
 }
 
 /* Free what the GC could not: buffers whose owners died while a batch still
  * referenced them. Only called once no work is pending. They go to the pool,
  * like any freed buffer, unless `reuse` is 0. */
-static void bury_graveyard(mrb_state *mrb, int reuse) {
+static void bury_graveyard(int reuse) {
   for (size_t i = 0; i < g_ctx.graveyard_len; i++) {
-    gpu_buffer_free_now(mrb, g_ctx.graveyard[i], reuse);
+    gpu_buffer_free_now(g_ctx.graveyard[i], reuse);
   }
   g_ctx.graveyard_len = 0;
   g_ctx.graveyard_bytes = 0;
 }
 
-void gpu_flush(mrb_state *mrb, GpuFlushReason why) {
-  if (!g_ctx.initialized) return;
+long gpu_flush(GpuFlushReason why) {
+  if (!g_ctx.initialized) return 0;
   VkResult r = VK_SUCCESS;
   const char *step = NULL;
   int gpu_done = 1;   /* the GPU is known to be done with the batch's buffers */
@@ -571,7 +550,7 @@ void gpu_flush(mrb_state *mrb, GpuFlushReason why) {
         if (gpu_done) vkResetFences(g_ctx.device, 1, &g_ctx.batch_fence);
       }
     }
-    if (gpu_profiling) gpu_profile_batch_done(why, wait_start, gpu_profile_now(), r == VK_SUCCESS);
+    if (gpu_profiling) gpu_profiler->batch_done(why, wait_start, gpu_profile_now(), r == VK_SUCCESS);
     /* Whatever happened, this command buffer is spent; the next batch_begin
      * resets it. */
     g_ctx.batch_recording = 0;
@@ -590,14 +569,16 @@ void gpu_flush(mrb_state *mrb, GpuFlushReason why) {
     g_ctx.batch_uniform = 0;
   }
   g_ctx.epoch++;
-  bury_graveyard(mrb, gpu_done);
-  gpu_pipelines_sweep(mrb);
+  bury_graveyard(gpu_done);
+  gpu_pipelines_sweep();
 
-  if (step && r != VK_SUCCESS) gpu_fail(mrb, r, step, "running the batch");
+  if (step && r != VK_SUCCESS) return gpu_fail_vk(r, step, "running the batch");
+  return 0;
 }
 
-void gpu_sync_buffer(mrb_state *mrb, GpuBuffer *buf) {
-  if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) gpu_flush(mrb, GPU_FLUSH_BUFFER);
+long gpu_sync_buffer(GpuBuffer *buf) {
+  if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) return gpu_flush(GPU_FLUSH_BUFFER);
+  return 0;
 }
 
 /* ---- Devices ----
@@ -619,12 +600,12 @@ void gpu_sync_buffer(mrb_state *mrb, GpuBuffer *buf) {
  *
  * Once the device has started it cannot change: buffers and pipelines of
  * every GPU gem live on it. Choosing the device already in use is accepted,
- * and anything else raises. */
+ * and anything else fails. */
 
 #define GPU_DEVICE_ENV "MRUBY_GPU_DEVICE"
 
-static void instance_ensure(mrb_state *mrb) {
-  if (g_ctx.instance_ready) return;
+static long instance_ensure(void) {
+  if (g_ctx.instance_ready) return 0;
   VkApplicationInfo app_info = {
     .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
     .pApplicationName = "mruby-gpu-runtime",
@@ -647,42 +628,52 @@ static void instance_ensure(mrb_state *mrb) {
     .ppEnabledExtensionNames = inst_ext_count ? inst_exts : NULL
   };
   VkResult r = vkCreateInstance(&inst_info, NULL, &g_ctx.instance);
-  if (r != VK_SUCCESS) gpu_fail(mrb, r, "vkCreateInstance", "starting Vulkan");
+  if (r != VK_SUCCESS) return gpu_fail_vk(r, "vkCreateInstance", "starting Vulkan");
   g_ctx.instance_ready = 1;
+  return 0;
 }
 
-/* The instance's physical devices, in a malloc'ed array the caller frees. */
-static VkPhysicalDevice *physical_devices(mrb_state *mrb, uint32_t *count) {
-  instance_ensure(mrb);
+/* The instance's physical devices, in a malloc'ed array the caller frees,
+ * or NULL. */
+static VkPhysicalDevice *physical_devices(uint32_t *count) {
+  if (instance_ensure() != 0) return NULL;
   uint32_t dev_count = 0;
   VkResult count_r = vkEnumeratePhysicalDevices(g_ctx.instance, &dev_count, NULL);
   if (count_r != VK_SUCCESS) {
-    gpu_fail(mrb, count_r, "vkEnumeratePhysicalDevices", "listing the Vulkan devices");
+    gpu_fail_vk(count_r, "vkEnumeratePhysicalDevices", "listing the Vulkan devices");
+    return NULL;
   }
   if (dev_count == 0) {
-    GPU_RAISE(mrb, GPU_RT_ERROR_DEVICE,
+    gpu_core_fail(GPU_CORE_DEVICE,
       "no Vulkan physical device found (is a Vulkan driver installed?)");
+    return NULL;
   }
   VkPhysicalDevice *devs = malloc(sizeof(VkPhysicalDevice) * dev_count);
-  if (!devs) GPU_RAISE(mrb, GPU_RT_ERROR_OUT_OF_MEMORY, "out of memory enumerating devices");
+  if (!devs) {
+    gpu_core_fail(GPU_CORE_OUT_OF_MEMORY, "out of memory enumerating devices");
+    return NULL;
+  }
   VkResult dev_r = vkEnumeratePhysicalDevices(g_ctx.instance, &dev_count, devs);
   /* VK_INCOMPLETE means a device appeared between the two calls; the ones
    * returned are valid. */
   if ((dev_r != VK_SUCCESS && dev_r != VK_INCOMPLETE) || dev_count == 0) {
     free(devs);
-    gpu_fail(mrb, dev_r == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : dev_r,
-             "vkEnumeratePhysicalDevices", "listing the Vulkan devices");
+    gpu_fail_vk(dev_r == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : dev_r,
+                "vkEnumeratePhysicalDevices", "listing the Vulkan devices");
+    return NULL;
   }
   *count = dev_count;
   return devs;
 }
 
-GpuDeviceEntry *gpu_devices_list(mrb_state *mrb, uint32_t *count) {
-  VkPhysicalDevice *devs = physical_devices(mrb, count);
+GpuDeviceEntry *gpu_devices_list(uint32_t *count) {
+  VkPhysicalDevice *devs = physical_devices(count);
+  if (!devs) return NULL;
   GpuDeviceEntry *entries = malloc(sizeof(GpuDeviceEntry) * *count);
   if (!entries) {
     free(devs);
-    GPU_RAISE(mrb, GPU_RT_ERROR_OUT_OF_MEMORY, "out of memory enumerating devices");
+    gpu_core_fail(GPU_CORE_OUT_OF_MEMORY, "out of memory enumerating devices");
+    return NULL;
   }
   for (uint32_t i = 0; i < *count; i++) {
     VkPhysicalDeviceProperties p;
@@ -731,26 +722,39 @@ static int device_by_name(const GpuDeviceEntry *entries, uint32_t count, const c
   return -1;
 }
 
-/* Free `entries` and raise `klass` with `what` followed by the list of
- * devices, so the message shows what could have been chosen. */
-static void raise_with_devices(mrb_state *mrb, struct RClass *klass, const char *what,
-                               GpuDeviceEntry *entries, uint32_t count) {
-  mrb_value msg = mrb_str_new_cstr(mrb, what);
-  mrb_str_cat_cstr(mrb, msg, " The devices are:");
+/* Add to a message that is cut at `size` bytes. */
+static void cat(char *buf, size_t size, size_t *at, const char *format, ...) GPU_CORE_PRINTF(4, 5);
+static void cat(char *buf, size_t size, size_t *at, const char *format, ...) {
+  if (*at + 1 >= size) return;
+  va_list ap;
+  va_start(ap, format);
+  int n = vsnprintf(buf + *at, size - *at, format, ap);
+  va_end(ap);
+  if (n < 0) return;
+  *at = (size_t)n < size - *at ? *at + (size_t)n : size - 1;
+}
+
+/* Free `entries` and record a failure of `kind` with `what` followed by the
+ * list of devices, so the message shows what could have been chosen.
+ * Returns -1. */
+static long fail_with_devices(long kind, const char *what,
+                              GpuDeviceEntry *entries, uint32_t count) {
+  char msg[GPU_CORE_MESSAGE_SIZE];
+  size_t at = 0;
+  msg[0] = '\0';
+  cat(msg, sizeof(msg), &at, "%s The devices are:", what);
   for (uint32_t i = 0; i < count; i++) {
-    char line[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 64];
-    snprintf(line, sizeof(line), "%s %u: \"%s\" (%s)", i ? "," : "", (unsigned)i,
-             entries[i].name, gpu_device_type_name(entries[i].type));
-    mrb_str_cat_cstr(mrb, msg, line);
+    cat(msg, sizeof(msg), &at, "%s %u: \"%s\" (%s)", i ? "," : "", (unsigned)i,
+        entries[i].name, gpu_device_type_name(entries[i].type));
   }
   free(entries);
-  mrb_exc_raise(mrb, mrb_exc_new_str(mrb, klass, msg));
+  return gpu_core_fail(kind, "%s", msg);
 }
 
 /* The device used when GPU.device= has said nothing: MRUBY_GPU_DEVICE, or
- * the first device that is not a CPU. Raises, after freeing `entries`, when
- * the variable matches no device. */
-static uint32_t default_device(mrb_state *mrb, GpuDeviceEntry *entries, uint32_t count) {
+ * the first device that is not a CPU, in *chosen. Fails, after freeing
+ * `entries`, when the variable matches no device. */
+static long default_device(GpuDeviceEntry *entries, uint32_t count, uint32_t *chosen) {
   const char *env = getenv(GPU_DEVICE_ENV);
   if (env && env[0] != '\0') {
     int found = -1;
@@ -764,32 +768,37 @@ static uint32_t default_device(mrb_state *mrb, GpuDeviceEntry *entries, uint32_t
       char what[256];
       snprintf(what, sizeof(what),
         "no Vulkan device matches the environment variable " GPU_DEVICE_ENV "=%.100s.", env);
-      raise_with_devices(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_DEVICE), what, entries,
-                         count);
+      return fail_with_devices(GPU_CORE_DEVICE, what, entries, count);
     }
-    return (uint32_t)found;
+    *chosen = (uint32_t)found;
+    return 0;
   }
   /* Prefer a real GPU over a software rasterizer. The Pi exposes both V3D
    * (hardware) and llvmpipe (CPU); pick the first non-CPU device so compute
    * actually runs on the GPU. Falls back to the first device if every device
    * is CPU-type. */
+  *chosen = 0;
   for (uint32_t i = 0; i < count; i++) {
-    if (entries[i].type != VK_PHYSICAL_DEVICE_TYPE_CPU) return i;
+    if (entries[i].type != VK_PHYSICAL_DEVICE_TYPE_CPU) {
+      *chosen = i;
+      break;
+    }
   }
   return 0;
 }
 
-void gpu_device_choose(mrb_state *mrb, int by_index, mrb_int index, const char *name) {
+long gpu_device_choose(int by_index, int64_t index, const char *name) {
   uint32_t count = 0;
-  GpuDeviceEntry *entries = gpu_devices_list(mrb, &count);
+  GpuDeviceEntry *entries = gpu_devices_list(&count);
+  if (!entries) return -1;
   uint32_t chosen;
-  char what[256];
+  char what[320];   /* the longest message below is 259 bytes */
 
   if (by_index) {
     if (index < 0 || (uint64_t)index >= count) {
-      snprintf(what, sizeof(what), "GPU.device = %ld: no Vulkan device has this index.",
-               (long)index);
-      raise_with_devices(mrb, E_ARGUMENT_ERROR, what, entries, count);
+      snprintf(what, sizeof(what), "GPU.device = %lld: no Vulkan device has this index.",
+               (long long)index);
+      return fail_with_devices(GPU_CORE_ARGUMENT, what, entries, count);
     }
     chosen = (uint32_t)index;
   } else if (name) {
@@ -797,14 +806,14 @@ void gpu_device_choose(mrb_state *mrb, int by_index, mrb_int index, const char *
     if (found < 0) {
       snprintf(what, sizeof(what), "GPU.device = \"%.100s\": no Vulkan device has this name.",
                name);
-      raise_with_devices(mrb, E_ARGUMENT_ERROR, what, entries, count);
+      return fail_with_devices(GPU_CORE_ARGUMENT, what, entries, count);
     }
     chosen = (uint32_t)found;
   } else {
     /* nil forgets an earlier choice even when the default then turns out to
      * be an MRUBY_GPU_DEVICE that matches nothing: the start reports that. */
     if (!g_ctx.initialized) g_ctx.choice_set = 0;
-    chosen = default_device(mrb, entries, count);
+    if (default_device(entries, count, &chosen) != 0) return -1;
   }
 
   if (g_ctx.initialized && chosen != g_ctx.device_index) {
@@ -813,17 +822,18 @@ void gpu_device_choose(mrb_state *mrb, int by_index, mrb_int index, const char *
       "%u. Choose before the first GPU operation, or set " GPU_DEVICE_ENV ".",
       (unsigned)g_ctx.device_index,
       g_ctx.device_index < count ? entries[g_ctx.device_index].name : "?", (unsigned)chosen);
-    raise_with_devices(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_GENERIC), what, entries,
-                       count);
+    return fail_with_devices(GPU_CORE_ERROR, what, entries, count);
   }
   free(entries);
   g_ctx.choice_set = (by_index || name) ? 1 : 0;
   g_ctx.choice_index = chosen;
+  return 0;
 }
 
 /* ---- Features ----
  *
- * What gpu_rt_context_has_feature and GPU.info[:features] answer. Two of the
+ * What gpu_core_has_feature (gpu_rt_context_has_feature) and GPU.info[:features]
+ * answer. Two of the
  * four need nothing turned on, and the other two are turned on at device
  * creation whenever the device has them, so that a gem can rely on a "yes":
  *
@@ -842,13 +852,13 @@ void gpu_device_choose(mrb_state *mrb, int by_index, mrb_int index, const char *
 #define GPU_MEMORY_BUDGET_EXT "VK_EXT_memory_budget"
 
 /* ---- Init ---- */
-void gpu_init(mrb_state *mrb) {
-  if (g_ctx.initialized) return;
+long gpu_init(void) {
+  if (g_ctx.initialized) return 0;
   /* A half-built context cannot be reused, and retrying would leak everything
    * the failed attempt created -- once per operation, since initialization is
    * lazy. One attempt per process; fix the environment and restart. */
   if (g_ctx.init_failed) {
-    GPU_RAISE(mrb, GPU_RT_ERROR_DEVICE,
+    return gpu_core_fail(GPU_CORE_DEVICE,
       "GPU initialization already failed in this process and is not retried");
   }
 
@@ -856,14 +866,16 @@ void gpu_init(mrb_state *mrb) {
    * (the instance is kept and reused), so a failure up to the device's
    * creation can be retried, for example after choosing another device. */
   uint32_t dev_count = 0;
-  GpuDeviceEntry *entries = gpu_devices_list(mrb, &dev_count);
-  uint32_t dev_index = g_ctx.choice_set ? g_ctx.choice_index
-                                        : default_device(mrb, entries, dev_count);
+  GpuDeviceEntry *entries = gpu_devices_list(&dev_count);
+  if (!entries) return -1;
+  uint32_t dev_index = g_ctx.choice_index;
+  if (!g_ctx.choice_set && default_device(entries, dev_count, &dev_index) != 0) return -1;
   free(entries);
-  VkPhysicalDevice *devs = physical_devices(mrb, &dev_count);
+  VkPhysicalDevice *devs = physical_devices(&dev_count);
+  if (!devs) return -1;
   if (dev_index >= dev_count) {
     free(devs);
-    mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_DEVICE),
+    return gpu_core_fail(GPU_CORE_DEVICE,
       "the chosen Vulkan device %d is gone; %d devices are left", (int)dev_index, (int)dev_count);
   }
   g_ctx.physical_device = devs[dev_index];
@@ -871,13 +883,13 @@ void gpu_init(mrb_state *mrb) {
   free(devs);
 
   /* Remember the dispatch limit, so an oversized array is reported rather
-   * than silently truncated (see dispatch_pipeline). */
+   * than silently truncated (see gpu_dispatch_pipeline). */
   VkPhysicalDeviceProperties dev_props;
   vkGetPhysicalDeviceProperties(g_ctx.physical_device, &dev_props);
   g_ctx.max_workgroups = dev_props.limits.maxComputeWorkGroupCount[0];
   g_ctx.device_type = dev_props.deviceType;
 
-  /* What one layout may bind (gpu_rt_pipeline_create checks a description
+  /* What one layout may bind (gpu_core_pipeline_create checks a description
    * against these). All of a layout's bindings are in one set and one stage,
    * so the smaller of the per-set and the per-stage limit counts. */
   const VkPhysicalDeviceLimits *lim = &dev_props.limits;
@@ -899,7 +911,9 @@ void gpu_init(mrb_state *mrb) {
   uint32_t qf_count = 0;
   vkGetPhysicalDeviceQueueFamilyProperties(g_ctx.physical_device, &qf_count, NULL);
   VkQueueFamilyProperties *qf_props = malloc(sizeof(VkQueueFamilyProperties) * qf_count);
-  if (!qf_props) GPU_RAISE(mrb, GPU_RT_ERROR_OUT_OF_MEMORY, "out of memory enumerating queue families");
+  if (!qf_props) {
+    return gpu_core_fail(GPU_CORE_OUT_OF_MEMORY, "out of memory enumerating queue families");
+  }
   vkGetPhysicalDeviceQueueFamilyProperties(g_ctx.physical_device, &qf_count, qf_props);
   int have_compute = 0;
   uint32_t timestamp_valid_bits = 0;
@@ -914,16 +928,16 @@ void gpu_init(mrb_state *mrb) {
   }
   free(qf_props);
   if (!have_compute) {
-    mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_DEVICE),
+    return gpu_core_fail(GPU_CORE_DEVICE,
       "device '%s' has no compute-capable queue family", dev_props.deviceName);
   }
 
   /* Features (see "Features" above). The structs chained below need a
    * device that speaks Vulkan 1.1; an older one reports none of them. */
-  int features[GPU_RT_FEATURE_COUNT] = {0};
+  int features[GPU_CORE_FEATURE_COUNT] = {0};
   uint32_t subgroup_size = 0;
   int have_8bit = 0, have_budget = 0;
-  features[GPU_RT_FEATURE_TIMESTAMP_QUERY] =
+  features[GPU_CORE_FEATURE_TIMESTAMP_QUERY] =
     timestamp_valid_bits != 0 && dev_props.limits.timestampPeriod > 0.0f;
   if (dev_props.apiVersion >= VK_API_VERSION_1_1) {
     VkPhysicalDeviceSubgroupProperties subgroup = {
@@ -937,7 +951,7 @@ void gpu_init(mrb_state *mrb) {
     if ((subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
         (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) &&
         subgroup.subgroupSize > 0) {
-      features[GPU_RT_FEATURE_SUBGROUPS] = 1;
+      features[GPU_CORE_FEATURE_SUBGROUPS] = 1;
       subgroup_size = subgroup.subgroupSize;
     }
 #ifdef VK_KHR_8bit_storage
@@ -955,8 +969,8 @@ void gpu_init(mrb_state *mrb) {
 #endif
     have_budget = has_device_ext(g_ctx.physical_device, GPU_MEMORY_BUDGET_EXT);
   }
-  features[GPU_RT_FEATURE_STORAGE_8BIT] = have_8bit;
-  features[GPU_RT_FEATURE_MEMORY_BUDGET] = have_budget;
+  features[GPU_CORE_FEATURE_STORAGE_8BIT] = have_8bit;
+  features[GPU_CORE_FEATURE_MEMORY_BUDGET] = have_budget;
 
   /* The heap that buffers come from, for the early GC (gpu_buffer.c, "Memory
    * and the GC"): the heap of the first memory type a buffer can use, which
@@ -1015,7 +1029,7 @@ void gpu_init(mrb_state *mrb) {
     dev_exts[dev_ext_count++] = GPU_PORTABILITY_SUBSET_EXT;
   }
   /* Turn on what the device has of the optional features, so that a "yes"
-   * from gpu_rt_context_has_feature means a gem may use it. */
+   * from gpu_core_has_feature means a gem may use it. */
   const void *dev_next = NULL;
 #ifdef VK_KHR_8bit_storage
   VkPhysicalDevice8BitStorageFeaturesKHR enable_8bit = {
@@ -1036,9 +1050,16 @@ void gpu_init(mrb_state *mrb) {
     .enabledExtensionCount = dev_ext_count,
     .ppEnabledExtensionNames = dev_ext_count ? dev_exts : NULL
   };
-  VK_CHECK(mrb, vkCreateDevice(g_ctx.physical_device, &dev_info, NULL, &g_ctx.device));
+  if (VK_CHECK(vkCreateDevice(g_ctx.physical_device, &dev_info, NULL, &g_ctx.device)) != 0) {
+    return -1;
+  }
   vkGetDeviceQueue(g_ctx.device, g_ctx.queue_family, 0, &g_ctx.queue);
   memcpy(g_ctx.features, features, sizeof(g_ctx.features));
+  /* The name is copied once: a caller may keep the pointer, and there is
+   * one device per process. */
+  memcpy(g_ctx.device_name, dev_props.deviceName, sizeof(g_ctx.device_name));
+  g_ctx.device_name[sizeof(g_ctx.device_name) - 1] = '\0';
+  g_ctx.api_version = dev_props.apiVersion;
   g_ctx.timestamp_period = dev_props.limits.timestampPeriod;
   g_ctx.timestamp_valid_bits = timestamp_valid_bits;
   g_ctx.subgroup_size = subgroup_size;
@@ -1049,7 +1070,9 @@ void gpu_init(mrb_state *mrb) {
     .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     .queueFamilyIndex = g_ctx.queue_family
   };
-  VK_CHECK(mrb, vkCreateCommandPool(g_ctx.device, &pool_info, NULL, &g_ctx.cmd_pool));
+  if (VK_CHECK(vkCreateCommandPool(g_ctx.device, &pool_info, NULL, &g_ctx.cmd_pool)) != 0) {
+    return -1;
+  }
 
   /* The one command buffer every dispatch is recorded into, and the fence
    * each flush waits on. Both live as long as the context. */
@@ -1059,9 +1082,9 @@ void gpu_init(mrb_state *mrb) {
     .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     .commandBufferCount = 1
   };
-  VK_CHECK(mrb, vkAllocateCommandBuffers(g_ctx.device, &cbai, &g_ctx.batch_cmd));
+  if (VK_CHECK(vkAllocateCommandBuffers(g_ctx.device, &cbai, &g_ctx.batch_cmd)) != 0) return -1;
   VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VK_CHECK(mrb, vkCreateFence(g_ctx.device, &fi, NULL, &g_ctx.batch_fence));
+  if (VK_CHECK(vkCreateFence(g_ctx.device, &fi, NULL, &g_ctx.batch_fence)) != 0) return -1;
   g_ctx.batch_recording = 0;
   g_ctx.batch_dispatches = 0;
   g_ctx.batch_sets = 0;
@@ -1077,8 +1100,10 @@ void gpu_init(mrb_state *mrb) {
   g_ctx.want_storage = g_ctx.pool_storage = 3 * GPU_MAX_DESC_SETS;
   g_ctx.want_uniform = g_ctx.pool_uniform = 0;
   g_ctx.batch_storage = g_ctx.batch_uniform = 0;
-  gpu_check(mrb, create_desc_pool(g_ctx.pool_storage, g_ctx.pool_uniform, &g_ctx.desc_pool),
-            "vkCreateDescriptorPool");
+  if (gpu_check(create_desc_pool(g_ctx.pool_storage, g_ctx.pool_uniform, &g_ctx.desc_pool),
+                "vkCreateDescriptorPool") != 0) {
+    return -1;
+  }
 
   g_ctx.mem_bytes = g_ctx.mem_peak = g_ctx.mem_gc_base = 0;
   g_ctx.mem_buffers = 0;
@@ -1089,17 +1114,22 @@ void gpu_init(mrb_state *mrb) {
 
   g_ctx.initialized = 1;
   g_ctx.init_failed = 0;
+  return 0;
 }
 
-void gpu_ensure_initialized(mrb_state *mrb) {
-  if (!g_ctx.initialized) gpu_init(mrb);
+long gpu_core_start(void) {
+  return g_ctx.initialized ? 0 : gpu_init();
+}
+
+long gpu_core_ready(void) {
+  return g_ctx.initialized ? 1 : 0;
 }
 
 /* ---- Shutdown ----
  *
  * Runs from the gem's final. mruby calls the finals of dependent gems first,
  * so by now they have destroyed the pipelines they created. */
-void gpu_shutdown(mrb_state *mrb) {
+void gpu_shutdown(void) {
   /* A choice belongs to the mruby that made it, not to the next one. */
   g_ctx.choice_set = 0;
   g_ctx.gc_threshold_set = 0;
@@ -1119,10 +1149,10 @@ void gpu_shutdown(mrb_state *mrb) {
    * now, so it is dropped rather than run. Nothing is in flight: every submit
    * is waited on before gpu_flush returns. */
   g_ctx.batch_recording = 0;
-  bury_graveyard(mrb, 1);
+  bury_graveyard(1);
   gpu_memory_pool_clear();
-  gpu_pipelines_shutdown(mrb);
-  gpu_profile_shutdown();
+  gpu_pipelines_shutdown();
+  gpu_profiler->shutdown();
   free(g_ctx.graveyard);
   g_ctx.graveyard = NULL;
   g_ctx.graveyard_cap = 0;
@@ -1148,4 +1178,8 @@ void gpu_shutdown(mrb_state *mrb) {
   vkDestroyInstance(g_ctx.instance, NULL);
   g_ctx.instance_ready = 0;
   g_ctx.initialized = 0;
+}
+
+void gpu_core_shutdown(void) {
+  gpu_shutdown();
 }

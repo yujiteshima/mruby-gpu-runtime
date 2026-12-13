@@ -120,7 +120,7 @@ The package names are `gpu_runtime`, `gpu_narray`, `gpu_kernel`, `gpu_image` and
 7. **The core owns every message** that reports a device, a shape or a value. The text is then the same in both forms. A message about the Ruby class of an argument is the binding's ([open question 3](#16-open-questions)).
 8. **Host floating-point code is compiled the same way in both forms.** A core source that computes floats on the host (FFT frequencies, twiddle tables, the colormap's limits) starts with a line that switches contraction off (`#pragma STDC FP_CONTRACT OFF` for clang, the `optimize` pragma for GCC). mruby compiles the core with its own flags (`-O3`), and spin compiles it with `cc -O2`, with no way to add a flag. Not checked with GCC; see [risks](#risks).
 9. **One thread**, as today.
-10. **Memory.** A core uses `malloc` and `free`. Running out of host memory is an error value (`GPU_CORE_OUT_OF_MEMORY`).
+10. **Memory.** A core uses `malloc` and `free`. Running out of host memory is an error value: `GPU_CORE_NO_MEMORY` for a buffer or a pipeline handle, which the binding for mruby raises as `NoMemoryError`, as `mrb_malloc` did there before the core, and `GPU_CORE_OUT_OF_MEMORY` (`GPU::OutOfMemoryError`) elsewhere, as before.
 
 Names: `gpu_core_` for the runtime, `gpu_na_` for narray, `gpu_kn_` for kernel, `gpu_img_` for image, `gpu_cam_` for camera.
 
@@ -144,6 +144,7 @@ typedef enum gpu_core_error_kind {
   GPU_CORE_RUNTIME,          /* RuntimeError */
   GPU_CORE_IO,               /* SystemCallError where the form has it, else RuntimeError */
   GPU_CORE_CAMERA,           /* GPU::Camera::Error */
+  GPU_CORE_NO_MEMORY,        /* NoMemoryError: no host memory for a buffer or a pipeline handle */
   GPU_CORE_KIND_COUNT
 } gpu_core_error_kind;
 
@@ -197,16 +198,18 @@ Neither collector knows how much device memory a buffer holds. #24 and #25 solve
 **The design: the policy stays in the core, and the collection is a hook.**
 
 ```c
-typedef void (*gpu_core_collect_fn)(void);
+typedef int (*gpu_core_collect_fn)(void);            /* 1: a collection ran; 0: none could run */
 void gpu_core_set_collect(gpu_core_collect_fn fn);   /* NULL: the core never asks */
 ```
 
-The core decides when (the step, the retry after a failure, the graveyard). The binding says how:
+The core decides when (the step, the retry after a failure, the graveyard). The binding says how, and whether a collection ran. It returns 0 when none can run now (in mruby, under `GC.disable` or inside `ObjectSpace.each_object`), and the core then counts none:
 
 ```c
 /* mruby */
-static void collect(void) {
-  if (g_mrb && !g_mrb->gc.disabled && !g_mrb->gc.iterating) mrb_full_gc(g_mrb);
+static int collect(void) {
+  if (!g_mrb || g_mrb->gc.disabled || g_mrb->gc.iterating) return 0;
+  mrb_full_gc(g_mrb);
+  return 1;
 }
 ```
 
@@ -214,10 +217,13 @@ static void collect(void) {
 # Spinel
 module GPU
   module Native
-    ffi_callback :collect_fn, [], :void
+    ffi_callback :collect_fn, [], :int
     ffi_func :gpu_core_set_collect, [:collect_fn], :void
   end
-  def self.collect = GC.start
+  def self.collect
+    GC.start
+    1
+  end
   Native.gpu_core_set_collect(method(:collect))
 end
 ```

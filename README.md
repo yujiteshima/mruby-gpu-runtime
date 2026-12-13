@@ -15,6 +15,7 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 - The runtime starts mruby's GC when the buffers have grown by a threshold, and when the device has no memory for a buffer, so a loop that makes temporary arrays needs no `GC.start`; see [Memory and the GC](#memory-and-the-gc).
 - The device can be chosen, and `GPU.info[:features]` says what it can do; see [Devices and features](#devices-and-features).
 - `GPU.profile { ... }` shows where the time of a block goes, as a table and as a trace for Perfetto; see [Profiling](#profiling).
+- The Vulkan code is a core in plain C, with no mruby header and with its errors as values, under the binding for mruby; see [The core](#the-core).
 
 ## What it will provide
 
@@ -380,6 +381,17 @@ mrb_raisef(mrb, gpu_rt_error_class(mrb, GPU_RT_ERROR_SHAPE),
            "shape mismatch: %d vs %d", (int)n, (int)m);
 ```
 
+## The core
+
+The C of this gem is in two parts, so that a second form of the runtime, for [Spinel](docs/spinel.md), can share the first:
+
+- **The core**, `src/core/`, with the header [`src/core/gpu_core.h`](src/core/gpu_core.h): the device, the buffers and their pool, the pipelines and the batch. It includes no mruby header. A function that fails returns `NULL` or `-1` instead of raising, and leaves the reason in a last-error record: `gpu_core_last_error_kind()` and `gpu_core_last_error_message()`, and for a Vulkan failure the operation, the reason and the `VkResult`. Host memory comes from `malloc`.
+- **The binding for mruby**, `src/*.c`: the `GPU` module, the C API of `include/gpu_runtime.h`, and the profiler. Each `gpu_rt_` function calls the core, and raises the class that the core's error stands for with the core's message. A gem on the C API sees the same classes and messages as before. The messages name the `gpu_rt_` functions in both forms.
+
+The core decides when a GC must run for device memory ([Memory and the GC](#memory-and-the-gc)). How to run one is up to the binding, through a hook (`gpu_core_set_collect`): the binding for mruby runs `mrb_full_gc`, and returns that it ran none while the GC is disabled.
+
+The CI builds the core alone, with gcc and clang, `-Wall -Werror` and no mruby include path, and links it with nothing but the Vulkan loader; see `Build the core alone` in [docs/ci-template.md](docs/ci-template.md).
+
 ## Build and test
 
 To build this gem on its own, add it to `build_config.rb`:
@@ -403,7 +415,7 @@ cd /path/to/mruby && MRUBY_CONFIG=build_config.rb rake
 
 `test/capi` gives the test script a way to call the C API. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader` with glslang 16.6.0 (see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)). The CI makes these headers again, fails if they differ from the commit, and runs `spirv-val` on them; see [docs/ci-template.md](docs/ci-template.md).
 
-mruby-gpu-narray's tests run on top of this gem as well.
+The tests of mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera run on top of this gem as well, in the CI too.
 
 ## License
 

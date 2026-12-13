@@ -728,6 +728,24 @@ static mrb_value t_raise_error(mrb_state *mrb, mrb_value self) {
   return mrb_nil_value();   /* not reached */
 }
 
+/* ---- two states ---- */
+
+/* GPURuntimeTest.open_and_close_state: opens another mrb_state and closes it
+ * again, as a program with two states does when it is done with one. Every
+ * gem's final function then runs for that state, and the runtime's must leave
+ * this one as it was: the GC that the runtime starts, and the profiler.
+ *
+ * Closing a state also shuts the device down, as the runtime has always done,
+ * and the final function of this gem releases the pipelines above. So call it
+ * only while this state holds nothing on the device: no buffer, no pipeline,
+ * nothing recorded. */
+static mrb_value t_open_and_close_state(mrb_state *mrb, mrb_value self) {
+  mrb_state *other = mrb_open();
+  if (!other) mrb_raise(mrb, E_RUNTIME_ERROR, "mrb_open failed");
+  mrb_close(other);
+  return mrb_nil_value();
+}
+
 void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   gpu_rt_require(mrb, 0, 1);
 
@@ -760,6 +778,7 @@ void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, t, "max_dims", t_max_dims, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "widen", t_widen, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, t, "device_env", t_device_env, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "open_and_close_state", t_open_and_close_state, MRB_ARGS_NONE());
 
   struct RClass *buf = mrb_define_class_under(mrb, t, "Buffer", mrb->object_class);
   MRB_SET_INSTANCE_TT(buf, MRB_TT_CDATA);
