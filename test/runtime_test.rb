@@ -594,6 +594,33 @@ if Object.const_defined?(:GPURuntimeTest)
       GPU.memory_limit = nil
       GPU.gc_threshold = nil
     end
+
+    # The same through the core, as the binding of a gem with a core creates
+    # its buffers (binding_test.c). Such a buffer does not name the state
+    # that asks for it, as gpu_rt_buffer_create does, so the binding names it
+    # with gpu_mrb_collect_for. Another state is closed first, so that this
+    # state is not named yet: the GC runs only if the binding names it.
+    GC.start
+    held = { buffers: GPU.memory[:buffers], pipelines: T.pipeline_count, pending: T.pending }
+    if held.values.all? { |v| v == 0 }
+      T.open_and_close_state
+      GPU.device = expected[:index] if default_fails
+      GPU.gc_threshold = 0
+      GPU.memory_limit = 4 << 20
+      begin
+        64.times { T.core_floats(1 << 16) }
+        ok("a gem's binding that creates buffers through the core gets the GC with gpu_mrb_collect_for")
+      rescue GPU::OutOfMemoryError => e
+        ng("a gem's binding that creates buffers through the core gets the GC with gpu_mrb_collect_for",
+           "#{e.message} #{GPU.memory.inspect}")
+      ensure
+        GPU.memory_limit = nil
+        GPU.gc_threshold = nil
+      end
+    else
+      ng("a gem's binding that creates buffers through the core gets the GC with gpu_mrb_collect_for",
+         "this state holds #{held.inspect} on the device, so another state is not closed")
+    end
     prof = GPU.profile { a = B.floats(256); T.inc(a); a.read }
     assert_true("and GPU.profile still records what runs",
                 prof.is_a?(GPU::Profile) && prof.dispatches.map { |x| x[:label] } == ["inc"],
@@ -839,6 +866,35 @@ if Object.const_defined?(:GPURuntimeTest)
     B.typed(0, [1 << 20, 1 << 28])   # float32
   end
   assert_true("and the device works after it", B.floats(2).write([1, 2]).read == [1.0, 2.0])
+
+  # -- a gem with a core --
+  #
+  # binding_test.c is written as the binding of a gem whose core creates its
+  # buffers, and raises what that core reports with gpu_mrb_raise_last, from
+  # gpu_runtime.h. A failure must come out as the class and the message that
+  # gpu_rt_buffer_create raises for it: a description that is not right, and
+  # a buffer the device cannot provide.
+  def raised_by
+    yield
+    nil
+  rescue => e
+    [e.class, e.message]
+  end
+  [["3 bytes with no dtype", [3, 1], -> { B.with_usage(3, 1) }],
+   ["usage 0", [16, 0], -> { B.with_usage(16, 0) }],
+   ["unknown usage bits", [16, 6], -> { B.with_usage(16, 6) }],
+   ["a size that disagrees with the shape", [12, 1, u8, [4]], -> { B.typed(u8, [4], 12) }],
+   ["a buffer the device cannot provide", [0, 1, f32, [1 << 20, 1 << 28]], -> { B.typed(f32, [1 << 20, 1 << 28]) }],
+  ].each do |what, args, by_rt|
+    expected_raise = raised_by(&by_rt)
+    got = raised_by { T.core_buffer(*args) }
+    assert_true("gpu_mrb_raise_last in another gem's binding raises as gpu_rt_buffer_create: #{what}",
+                !expected_raise.nil? && got == expected_raise, "#{got.inspect} vs #{expected_raise.inspect}")
+  end
+  c = T.core_buffer(0, 1, i32, [2, 3])
+  assert_true("a buffer that another gem's core created is a Buffer like the others",
+              T.buffer?(c) && c.dtype == i32 && c.shape == [2, 3] && c.bytesize == 24,
+              [c.dtype, c.shape, c.bytesize].inspect)
 
   # -- dispatches that do not fit the pipeline --
   GPU.sync

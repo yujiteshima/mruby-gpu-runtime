@@ -160,7 +160,7 @@ Each form has one function that raises from the record:
 
 | | mruby | Spinel |
 |---|---|---|
-| Where | `gpu_mrb_raise_last(mrb)`, in the runtime's binding, exported to the other gems' bindings | `GPU.raise_last`, in `gpu_runtime.rb` |
+| Where | `gpu_mrb_raise_last(mrb)`, in the runtime's binding (`src/gpu_api.c`), declared in `include/gpu_runtime.h` for the other gems' bindings | `GPU.raise_last`, in `gpu_runtime.rb` |
 | How it is used | `if (!buf) gpu_mrb_raise_last(mrb);` | `GPU.raise_last if handle == nil` |
 | The table from kind to class | a `switch` | a chain of `raise X, message if kind == N` |
 
@@ -212,6 +212,8 @@ static int collect(void) {
   return 1;
 }
 ```
+
+`g_mrb` is the state that last asked for a buffer. `gpu_rt_buffer_create` names it, and so does the binding of a gem whose core creates buffers, with `gpu_mrb_collect_for(mrb)` from `include/gpu_runtime.h` before such a call.
 
 ```ruby
 # Spinel
@@ -348,7 +350,7 @@ What stays in `src/*.c`:
 - building Ruby values: Arrays, Hashes, Strings, Symbols;
 - `RData`, the `mrb_data_type` and its `dfree`;
 - `gpu_mrb_raise_last`, and `TypeError`s about an argument's class;
-- the collect hook, with mruby's two conditions (the GC disabled, objects being iterated);
+- the collect hook, with mruby's two conditions (the GC disabled, objects being iterated), and in the other gems' bindings `gpu_mrb_collect_for(mrb)` before a core call that may create a buffer;
 - the GC arena around loops that make objects;
 - `mrb_funcall` where a Ruby method must run between two core calls;
 - the `gpu_rt_*` API of `gpu_runtime.h`, as wrappers over the core.
