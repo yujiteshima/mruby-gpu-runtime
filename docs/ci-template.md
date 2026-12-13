@@ -48,7 +48,7 @@ The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fail
    | `CORE_LIBRARIES` | the libraries your core links against, without `-l` | `vulkan` |
    | `SPIN_TEST_DIR` | the spin application whose `test/*.rb` programs `spin test` runs | `test/spinel` |
    | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `4aba5e87…a916` |
-   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb` |
+   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb test/spinel/test/storage_limit_test.rb` |
    | `GC_STRESS` | whether your own suite and `spin test` run once more with `GPU_CORE_GC_STRESS=1` | `'true'` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
