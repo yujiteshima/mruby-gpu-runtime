@@ -32,8 +32,9 @@ env:
   # in a build without test/capi, and CI must not pass without them. Set it to
   # 'false' if your script skips tests on purpose on lavapipe. The DOWNSTREAM
   # suites never check this: their scripts belong to other gems. With 'true',
-  # the first `spin test` also fails when a program skips itself: only the run
-  # with GPU_CORE_GC_STRESS=1 (GC_STRESS) may skip one.
+  # the first `spin test` also fails when a program skips itself, and the run
+  # with GPU_CORE_GC_STRESS=1 (GC_STRESS) fails when a program skips itself
+  # for a reason that does not name GPU_CORE_GC_STRESS.
   FAIL_ON_SKIP: 'true'
 
   # Test-only gems inside this repository: directories relative to the
@@ -124,10 +125,14 @@ env:
   # Whether the tests run once more with GPU_CORE_GC_STRESS=1, which makes the
   # core collect before every creation of a buffer (docs/spinel.md, section
   # 5): a binding that leaves an array in use unreachable then fails at once.
-  # With 'true', this gem's own suite runs a second time with it, and so does
-  # `spin test` when SPIN_TEST_DIR is set. A test that counts the core's
-  # collections cannot expect the same numbers then: it checks less, or a
-  # Spinel program skips itself (exit status 77).
+  # What that collection frees goes back to the device, not to the pool, and
+  # the host record of every freed buffer is kept, overwritten, so a handle
+  # used after its buffer was freed does not read the next buffer (README.md,
+  # "Memory and the GC"). With 'true', this gem's own suite runs a second time
+  # with it, and so does `spin test` when SPIN_TEST_DIR is set. A test that
+  # counts the core's collections or the pool's hits cannot expect the same
+  # numbers then: it checks less, or a Spinel program skips itself (exit
+  # status 77) with a reason that names GPU_CORE_GC_STRESS.
   #
   # Set it to 'false' when the gem's tests do not create buffers.
   GC_STRESS: 'true'
@@ -444,6 +449,13 @@ jobs:
           status=0
           spin test | tee "$RUNNER_TEMP/spin-test-stress.log" || status=$?
           echo "spin test with GPU_CORE_GC_STRESS=1, $RUNNER_ARCH: $(tail -1 "$RUNNER_TEMP/spin-test-stress.log")" >> "$GITHUB_STEP_SUMMARY"
+          # A program may skip itself here only for the switch, and its reason
+          # says so (see FAIL_ON_SKIP).
+          other=$(grep '^skip ' "$RUNNER_TEMP/spin-test-stress.log" | grep -v 'GPU_CORE_GC_STRESS' || true)
+          if [ "$FAIL_ON_SKIP" = true ] && [ -n "$other" ]; then
+            echo "::error::spin test with GPU_CORE_GC_STRESS=1 skipped a program for another reason: $(echo "$other" | head -1)"
+            status=1
+          fi
           exit "$status"
 
   test:

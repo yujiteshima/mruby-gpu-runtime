@@ -246,7 +246,7 @@ NArray.wrap(Native.gpu_na_add(@handle, other.handle))          # right: self and
 Native.gpu_na_add(@handle, other.reshape(1, 4).handle)         # wrong: nothing holds the reshaped array
 ```
 
-To find mistakes, the core has a stress switch (`GPU_CORE_GC_STRESS=1`): it asks for a collection at every creation. Both forms run their tests once with it.
+To find mistakes, the core has a stress switch (`GPU_CORE_GC_STRESS=1`): it asks for a collection at every creation. What that collection frees goes back to the device, not to the pool, and the host record of every buffer freed while the switch is on is kept, filled with a fixed pattern, until the device shuts down. So a handle used after its buffer was freed fails where it is used, instead of reading the buffer that the same creation makes next (README.md, "Memory and the GC"). Both forms run their tests once with it.
 
 ## 6. The cores, gem by gem
 

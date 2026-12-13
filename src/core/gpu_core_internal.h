@@ -52,6 +52,8 @@ typedef struct gpu_rt_buffer {
   VkDeviceSize allocated;   /* bytes of device memory asked for: what GPU.memory counts */
   VkBufferUsageFlags vk_usage;  /* what `buffer` was created with; with `bytes`, its key in the pool */
   int mapped;               /* between gpu_core_buffer_map and gpu_core_buffer_unmap */
+  int stress_freed;         /* the stress switch's collection released it: its device buffer
+                             * goes back to the device, not to the pool (gpu_buffer.c) */
 } GpuBuffer;
 
 /* Descriptor sets the pool holds. A batch that needs more is flushed early,
@@ -296,10 +298,18 @@ long gpu_sync_buffer(GpuBuffer *buf);
 GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage);
 
 /* Free the struct now, and put the buffer's memory in the pool, or give it
- * back to the device if the pool does not take it, or if `reuse` is 0. The
- * caller knows that no recorded dispatch uses the buffer; when it cannot
- * know that the GPU is done with it, it passes 0 for `reuse`. */
+ * back to the device if the pool does not take it, or if `reuse` is 0, or if
+ * the stress switch's collection released the buffer. The caller knows that
+ * no recorded dispatch uses the buffer; when it cannot know that the GPU is
+ * done with it, it passes 0 for `reuse`. With the stress switch on, the
+ * struct is filled with a fixed pattern and kept instead of freed
+ * (gpu_buffer.c). */
 void       gpu_buffer_free_now(GpuBuffer *buf, int reuse);
+
+/* Free the structs that the stress switch kept. gpu_shutdown calls it after
+ * it has freed the graveyard; a buffer released after the shutdown frees its
+ * struct at once (gpu_core_buffer_release). */
+void       gpu_buffer_stress_records_free(void);
 
 /* The step of the early collection and the limit of the pool that follow
  * from mem_heap, GPU.gc_threshold= and GPU.pool_limit=. Called when one of

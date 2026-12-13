@@ -33,6 +33,7 @@
 #include "gpu_core_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* ---- Memory and the GC ----
  *
@@ -101,11 +102,26 @@
  * section 5). With GPU_CORE_GC_STRESS set to anything but "" or "0" when the
  * core starts, the hook also runs before every creation, so a buffer that a
  * caller leaves unreachable while it uses it is freed at once, and the
- * caller's tests fail every time instead of once in many runs. This
- * collection is not one of the core's: it counts in no statistic, starts no
- * round of the pool and runs no batch, and the two GCs above still run when
- * they would without it. It frees buffers sooner, though, so a test that
- * counts the core's GCs or the pool's hits cannot expect the same numbers.
+ * caller's tests fail every time instead of once in many runs. Two more
+ * rules keep such a buffer from coming straight back under its old handle,
+ * where the caller would read the next buffer and notice nothing:
+ *
+ *   - What this collection frees goes back to the device, not to the pool,
+ *     so the creation that started it cannot take the device buffer it has
+ *     just freed. (One that the pending batch still uses waits for the
+ *     batch first, as always, and then goes to the device too.) What the
+ *     program frees itself, with a GC of its own or by releasing a buffer,
+ *     goes to the pool as it does without the switch.
+ *   - Until the core shuts down, every struct it frees is filled with a
+ *     fixed pattern and kept (buffer_struct_free below): a handle used after
+ *     its buffer was freed reads that pattern, never a newer buffer, and a
+ *     map or a dispatch with it fails in the driver.
+ *
+ * This collection is not one of the core's: it counts in no statistic,
+ * starts no round of the pool and runs no batch, and the two GCs above still
+ * run when they would without it. It frees buffers sooner, though, and what
+ * it frees never reaches the pool, so a test that counts the core's GCs or
+ * the pool's hits cannot expect the same numbers.
  *
  * ---- The pool ----
  *
@@ -203,6 +219,10 @@ static VkDeviceSize memory_step(VkDeviceSize bytes) {
 }
 
 static gpu_core_collect_fn g_collect = NULL;
+
+/* Set while the stress switch's collection runs: gpu_core_buffer_release
+ * marks what it frees then (see "Memory and the GC" above). */
+static int stress_collecting = 0;
 
 void gpu_core_set_collect(gpu_core_collect_fn fn) {
   g_collect = fn;
@@ -346,7 +366,12 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
   if (usage & GPU_CORE_BUFFER_UNIFORM) vk_usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 
   /* The stress switch, then the early GC (see "Memory and the GC" above). */
-  if (g_ctx.gc_stress && g_collect) g_collect();
+  if (g_ctx.gc_stress && g_collect) {
+    const int outer = stress_collecting;
+    stress_collecting = 1;
+    g_collect();
+    stress_collecting = outer;
+  }
   int collected = 0;
   const VkDeviceSize step = memory_step(bytes);
   if (memory_step_passed(bytes, step)) {
@@ -370,6 +395,7 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
     buf->allocated = 0;
     buf->vk_usage = vk_usage;
     buf->mapped = 0;
+    buf->stress_freed = 0;
     buf->epoch = 0;   /* never bound; no batch can be waiting on it */
     buf->profile_mapped = 0;
     buf->dtype = GPU_CORE_DTYPE_FLOAT32;
@@ -443,6 +469,45 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
   }
 }
 
+/* ---- The structs that the stress switch keeps ----
+ *
+ * With the switch on, a freed struct is not given back to malloc, where the
+ * next buffer would get it. It is filled with GPU_STRESS_PATTERN and kept
+ * until gpu_shutdown: sizes, extents and a dtype that no buffer has, and
+ * Vulkan handles that are none. The cost is the struct (120 bytes on a
+ * 64-bit host) and a pointer to it, for every buffer freed while the switch
+ * is on. */
+#define GPU_STRESS_PATTERN 0xA5
+static GpuBuffer **stress_records;
+static size_t stress_records_len, stress_records_cap;
+
+static void buffer_struct_free(GpuBuffer *buf) {
+  if (g_ctx.gc_stress) {
+    if (stress_records_len == stress_records_cap) {
+      size_t cap = stress_records_cap ? stress_records_cap * 2 : 1024;
+      GpuBuffer **r = realloc(stress_records, cap * sizeof(*r));
+      if (r) {
+        stress_records = r;
+        stress_records_cap = cap;
+      }
+    }
+    if (stress_records_len < stress_records_cap) {
+      memset(buf, GPU_STRESS_PATTERN, sizeof(*buf));
+      stress_records[stress_records_len++] = buf;
+      return;
+    }
+    /* No host memory to keep it: freed as without the switch. */
+  }
+  free(buf);
+}
+
+void gpu_buffer_stress_records_free(void) {
+  for (size_t i = 0; i < stress_records_len; i++) free(stress_records[i]);
+  free(stress_records);
+  stress_records = NULL;
+  stress_records_len = stress_records_cap = 0;
+}
+
 /* ---- Free the struct; the device buffer goes to the pool, or to the device ----
  *
  * `reuse` is 0 for a buffer that must not be handed out again. */
@@ -454,13 +519,14 @@ void gpu_buffer_free_now(GpuBuffer *buf, int reuse) {
     .buffer = buf->buffer, .memory = buf->memory,
     .bytes = buf->bytes, .allocated = buf->allocated, .usage = buf->vk_usage
   };
+  if (buf->stress_freed) reuse = 0;   /* see "Memory and the GC" */
   if (!reuse || !gpu_pool_put(&g_ctx.pool, &item)) gpu_pool_item_destroy(g_ctx.device, &item);
   g_ctx.mem_bytes -= buf->allocated;
   g_ctx.mem_buffers--;
   /* Whatever freed it, the runtime's GC or mruby's own: the early GC counts
    * from the least the buffers have held. */
   if (g_ctx.mem_bytes < g_ctx.mem_gc_base) g_ctx.mem_gc_base = g_ctx.mem_bytes;
-  free(buf);
+  buffer_struct_free(buf);
 }
 
 /* Runs as the GC finalizer, so it must not fail and must not block: a buffer
@@ -472,6 +538,7 @@ void gpu_core_buffer_release(GpuBuffer *buf) {
     free(buf);
     return;
   }
+  if (stress_collecting) buf->stress_freed = 1;
   if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) {
     if (g_ctx.graveyard_len == g_ctx.graveyard_cap) {
       size_t cap = g_ctx.graveyard_cap ? g_ctx.graveyard_cap * 2 : 64;

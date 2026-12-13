@@ -66,7 +66,7 @@ A test script can leave tests out and still print `ALL TESTS PASSED`. `test/runt
 
 Set it to `'false'` if your script skips tests on purpose on lavapipe, for example a test that needs a limit lavapipe does not have. The `DOWNSTREAM` suites never check for `SKIP` lines, because their scripts belong to other gems.
 
-With `'true'`, the first `spin test` also fails when a program skips itself (exit status 77). Only the run with `GPU_CORE_GC_STRESS=1` may skip one; see `GC_STRESS`.
+With `'true'`, the first `spin test` also fails when a program skips itself (exit status 77). Only the run with `GPU_CORE_GC_STRESS=1` may skip one, and only for the switch: it fails when the reason a program gives (the line `skip <program>: <reason>`) does not name `GPU_CORE_GC_STRESS`. See `GC_STRESS`.
 
 ### `TEST_GEMS`
 
@@ -157,7 +157,7 @@ The `spin test` job, on `ubuntu-24.04` and `ubuntu-24.04-arm`:
 1. installs the toolchain, the Vulkan loader's development files and lavapipe
 2. restores Spinel from the cache, keyed by `SPINEL_COMMIT`, the OS and the architecture. On a miss it clones `https://github.com/matz/spinel` at that commit, runs `make deps && make && make install` with Ruby 3.4 (building Spinel needs Prism, which Ubuntu's Ruby 3.2 lacks), and caches the installed tree. The installed tree, not the build tree's `bin/` and `lib/`: the compiler also reads `builtins/` and `packages/`
 3. runs `spin test` in `SPIN_TEST_DIR`, with `XDG_CACHE_HOME` in the runner's temporary directory, and fails if a program fails, or skips itself while `FAIL_ON_SKIP` is `'true'`
-4. with `GC_STRESS`, runs `spin test` once more with `GPU_CORE_GC_STRESS=1`. It builds nothing again, and runs every program
+4. with `GC_STRESS`, runs `spin test` once more with `GPU_CORE_GC_STRESS=1`. It builds nothing again, runs every program, and fails if a program fails, or skips itself for a reason that does not name `GPU_CORE_GC_STRESS` while `FAIL_ON_SKIP` is `'true'`
 
 `TWIN_TESTS` lists the programs that use only what both forms have. The `Test` job of the gem's own suite runs each with the mruby it has built, and compares the output with the same `.expected`. A program that prints anything else under mruby fails the job, so the two bindings cannot drift apart unnoticed.
 
@@ -174,7 +174,9 @@ With `GC_STRESS: 'true'`:
 - the gem's own suite runs its test script a second time, with the variable, and fails as the first run does. The `DOWNSTREAM` suites do not run twice.
 - `spin test` runs a second time, with the variable.
 
-These GCs free buffers sooner, so a test that counts the core's GCs or the pool's hits cannot expect the same numbers. `test/runtime_test.rb` notices that a buffer nothing holds is freed at once, and then does not test those counts. A Spinel program asks the core (`GPU_CORE_MEMORY_GC_STRESS`) and skips itself with exit status 77, as `test/spinel/test/collect_test.rb` does.
+What these GCs free goes back to the device, not to the pool, and the host record of every buffer freed while the switch is on is kept, filled with a fixed pattern, until the device shuts down. So a handle that a binding uses after its buffer was freed does not read the next buffer, as it could if the record and the device buffer came straight back to the creation that freed them (`test/spinel/test/dangling_test.rb`).
+
+These GCs free buffers sooner, and what they free never reaches the pool, so a test that counts the core's GCs or the pool's hits cannot expect the same numbers. `test/runtime_test.rb` notices that a buffer nothing holds is freed at once, and then does not test those counts; where the pool's counts change, it asks the core whether the switch is on (`GPURuntimeTest.gc_stress?`). A Spinel program asks the core (`GPU_CORE_MEMORY_GC_STRESS`) and skips itself with exit status 77, as `test/spinel/test/collect_test.rb` does. The reason it prints must name `GPU_CORE_GC_STRESS`, or the run fails (see `FAIL_ON_SKIP`).
 
 Set it to `'false'` when the gem's tests create no buffers.
 

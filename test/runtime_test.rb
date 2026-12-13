@@ -1159,7 +1159,9 @@ if Object.const_defined?(:GPURuntimeTest)
   # mruby runs a full GC at every allocation and frees them first, and with
   # GPU_CORE_GC_STRESS=1 the core collects before every creation of a buffer:
   # `lazy` is then false, and those tests only check that nothing fails and
-  # nothing in use is lost.
+  # nothing in use is lost. What the switch's collection frees goes to the
+  # device, not to the pool (README.md, "Memory and the GC"), so the tests of
+  # the pool ask T.gc_stress? where that changes what they count.
   n = 1 << 16                                   # floats in one buffer: 256 KiB
   seq = (0...8).to_a
   fill = lambda { |b| b.write(Array.new(n, 0.0)); b }
@@ -1171,6 +1173,7 @@ if Object.const_defined?(:GPURuntimeTest)
   200.times { Object.new }
   lazy = GPU.memory[:buffers] >= count0 + 2
   puts "NOTE  a GC frees buffers at once here (GPU_CORE_GC_STRESS=1, or MRB_GC_STRESS): the counts of the runtime's GCs are not tested" unless lazy
+  core_stress = T.gc_stress?
   # What one buffer of n floats counts for. The most of three: a GC of
   # mruby's that frees something else in between makes it look smaller.
   kept = []
@@ -1189,6 +1192,20 @@ if Object.const_defined?(:GPURuntimeTest)
     GPU.memory[:bytes]
   end
 
+  # A buffer that nothing holds, and then a new one of its size: with the
+  # stress switch, the collection before the new one frees the old one, and
+  # the core must not hand the old struct or the old device buffer to the
+  # new one (test/spinel/test/dangling_test.rb runs the same in Spinel).
+  # Without the switch the old one is alive throughout. GPU.gc_threshold is
+  # 0 here, and there is no limit: no GC of the core's runs in between.
+  GPU.pool_limit = 0                            # an empty pool that takes what is freed
+  GPU.pool_limit = nil
+  own_struct, own_memory, reads_old, freed = T.dangling
+  assert_true("a new buffer has a struct and a device buffer of its own, and the handle of a freed one does not read as it",
+              own_struct && own_memory && reads_old, [own_struct, own_memory, reads_old].inspect)
+  assert_true("with GPU_CORE_GC_STRESS=1, the collection before the new buffer freed the old one",
+              !core_stress || freed)
+
   # The retry: unreachable buffers are freed when the limit is reached.
   base = settle.call
   GPU.memory_limit = base + 8 * per
@@ -1206,9 +1223,17 @@ if Object.const_defined?(:GPURuntimeTest)
   assert_true("each of those GCs is counted once", m1[:gc_runs] - m0[:gc_runs] == m1[:gc_retries] - m0[:gc_retries])
   assert_true("and the buffers never held more than the limit, with those in the pool",
               most <= base + 8 * per, "#{most} > #{base + 8 * per}")
-  assert_true("the buffers that those GCs freed were used again, so the device created 8 of the 50",
-              m1[:pool_hits] > m0[:pool_hits] &&
-              (!lazy || m1[:pool_hits] - m0[:pool_hits] == 42), "#{m1[:pool_hits] - m0[:pool_hits]} from the pool")
+  if core_stress
+    # The switch's collection frees each buffer before the next is created,
+    # and gives it to the device: the limit is never reached, and nothing
+    # enters the pool.
+    assert_true("with GPU_CORE_GC_STRESS=1 the collection before each creation frees the last buffer, and the device takes it back, not the pool",
+                m1[:pool_hits] == m0[:pool_hits], "#{m1[:pool_hits] - m0[:pool_hits]} from the pool")
+  else
+    assert_true("the buffers that those GCs freed were used again, so the device created 8 of the 50",
+                m1[:pool_hits] > m0[:pool_hits] &&
+                (!lazy || m1[:pool_hits] - m0[:pool_hits] == 42), "#{m1[:pool_hits] - m0[:pool_hits]} from the pool")
+  end
 
   # Buffers in use are not freed, and their contents stay.
   kept = (0...4).map { |i| B.floats(8).write(seq.map { |v| v + i }) }

@@ -1154,6 +1154,7 @@ void gpu_shutdown(void) {
    * is waited on before gpu_flush returns. */
   g_ctx.batch_recording = 0;
   bury_graveyard(1);
+  gpu_buffer_stress_records_free();
   gpu_memory_pool_clear();
   gpu_pipelines_shutdown();
   gpu_profiler->shutdown();

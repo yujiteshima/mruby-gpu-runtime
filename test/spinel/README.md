@@ -10,6 +10,7 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 | `errors_test.rb` | Every kind of the core's last-error record, through `GPU.raise_last`: class, ancestors, message |
 | `buffers_test.rb` | Buffers through `GPU::Native`: shape, dtype, tag, bytes in and out, the errors of the core, the pool |
 | `collect_test.rb` | The collect hook: 4,000 buffers that nothing holds, with a collection every 16, and `GPU.memory_limit` |
+| `dangling_test.rb` | A handle used after its buffer was freed: with the stress switch it must not read the buffer created next |
 
 This directory is a spin application, because `spin test` runs the programs
 in `test/` of the directory it runs in. Its `spin.toml` names the repository
@@ -55,14 +56,23 @@ also collects before every creation of a buffer, so a binding that leaves an
 array in use unreachable fails at once (README.md, "Memory and the GC"):
 
 ```sh
-GPU_CORE_GC_STRESS=1 spin test    # 3/3 passed, 1 skipped
+GPU_CORE_GC_STRESS=1 spin test    # 4/4 passed, 1 skipped
 ```
 
 The programs print the same with it, except `collect_test.rb`, which counts
 the collections of the core's policy. It asks the core whether the switch is
 on (`GPU_CORE_MEMORY_GC_STRESS`), and if so skips itself with exit status 77,
-which `spin test` reports as a skip. Without the switch no program may skip:
-CI fails then.
+which `spin test` reports as a skip. Without the switch no program may skip,
+and with it a program may skip only with a reason that names
+`GPU_CORE_GC_STRESS`: CI fails otherwise.
+
+`dangling_test.rb` checks what the switch does besides collecting. The
+collection before a creation frees a buffer whose object nothing holds, and
+the core then gives its device buffer back to the device, not to the pool,
+and keeps its record, overwritten with a fixed pattern. So a handle used
+after the buffer was freed reads neither the record nor the memory of the
+buffer being created. Before the core did this, all three of its lines were
+false with the switch.
 
 ## Both forms
 
