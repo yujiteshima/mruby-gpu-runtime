@@ -1,16 +1,82 @@
 /* core_test.c -- what the tests need from the core itself.
  *
  * capi_test.c uses gpu_runtime.h and nothing else, the way a GPU gem does.
- * This file goes past it on purpose, to the core (gpu_core.h), for the
- * tests of the stress switch in test/runtime_test.rb.
+ * This file goes past it on purpose, to the core (gpu_core.h) and to the
+ * function that raises the core's failures in the binding for mruby
+ * (gpu_mrb_raise_last). It serves two kinds of test:
  *
- * No gem should copy it: the core is not part of the C API.
+ *   - The programs that both forms run (test/spinel/test/errors_test.rb):
+ *     test/spinel/gpu_runtime_test.rb defines the same functions and
+ *     constants in Ruby for the binding for Spinel, so one program prints
+ *     the same in mruby and in Spinel.
+ *   - The tests of the stress switch in test/runtime_test.rb.
+ *
+ * No gem should copy it: the core and gpu_mrb_raise_last are not part of
+ * the C API.
  */
 #include "core_test.h"
 #include <gpu_core.h>
 #include <gpu_runtime.h>
 #include <mruby/array.h>
 #include <mruby/class.h>
+#include <mruby/string.h>
+#include <errno.h>
+
+/* src/gpu_internal.h, which is not installed. */
+mrb_noreturn void gpu_mrb_raise_last(mrb_state *mrb);
+
+/* GPURuntimeTest.fail_then_raise(kind, format, a = "", b = "", c = "")
+ * Records a failure with gpu_core_fail, as the core records its own, and
+ * raises it with gpu_mrb_raise_last, as the binding raises every failure of
+ * the core. `format` may hold %s and %% only; each %s takes the next of a,
+ * b and c. For GPU_CORE_IO, errno is ENOENT when the failure is recorded. */
+static mrb_value t_fail_then_raise(mrb_state *mrb, mrb_value self) {
+  mrb_int kind;
+  const char *format, *a = "", *b = "", *c = "";
+  mrb_get_args(mrb, "iz|zzz", &kind, &format, &a, &b, &c);
+  int strings = 0;
+  for (const char *p = format; *p; p++) {
+    if (*p != '%') continue;
+    p++;
+    if (*p == 's') {
+      strings++;
+    } else if (*p != '%') {
+      mrb_raise(mrb, E_ARGUMENT_ERROR, "fail_then_raise: the format may hold %s and %% only");
+    }
+  }
+  if (strings > 3) mrb_raise(mrb, E_ARGUMENT_ERROR, "fail_then_raise: at most three %s");
+  if (kind == GPU_CORE_IO) errno = ENOENT;
+  long r = gpu_core_fail((long)kind, format, a, b, c);
+  if (r != -1) mrb_raisef(mrb, E_RUNTIME_ERROR, "gpu_core_fail returned %d", (int)r);
+  gpu_mrb_raise_last(mrb);
+  return mrb_nil_value();   /* not reached */
+}
+
+static mrb_value string_or_nil(mrb_state *mrb, const char *s) {
+  return s ? mrb_str_new_cstr(mrb, s) : mrb_nil_value();
+}
+
+/* GPURuntimeTest.last_error_kind, _message, _vk_result, _operation, _reason:
+ * the core's last-error record. */
+static mrb_value t_last_error_kind(mrb_state *mrb, mrb_value self) {
+  return mrb_fixnum_value((mrb_int)gpu_core_last_error_kind());
+}
+
+static mrb_value t_last_error_message(mrb_state *mrb, mrb_value self) {
+  return string_or_nil(mrb, gpu_core_last_error_message());
+}
+
+static mrb_value t_last_error_vk_result(mrb_state *mrb, mrb_value self) {
+  return mrb_fixnum_value((mrb_int)gpu_core_last_error_vk_result());
+}
+
+static mrb_value t_last_error_operation(mrb_state *mrb, mrb_value self) {
+  return string_or_nil(mrb, gpu_core_last_error_operation());
+}
+
+static mrb_value t_last_error_reason(mrb_state *mrb, mrb_value self) {
+  return string_or_nil(mrb, gpu_core_last_error_reason());
+}
 
 /* GPURuntimeTest.gc_stress? -> whether GPU_CORE_GC_STRESS turned the core's
  * stress switch on. GPU.memory leaves it out, and the core knows it once the
@@ -58,6 +124,18 @@ static mrb_value t_dangling(mrb_state *mrb, mrb_value self) {
 }
 
 void core_test_init(mrb_state *mrb, struct RClass *t) {
+  mrb_define_module_function(mrb, t, "fail_then_raise", t_fail_then_raise, MRB_ARGS_ARG(2, 3));
+  mrb_define_module_function(mrb, t, "last_error_kind", t_last_error_kind, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "last_error_message", t_last_error_message, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "last_error_vk_result", t_last_error_vk_result, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "last_error_operation", t_last_error_operation, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "last_error_reason", t_last_error_reason, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "gc_stress?", t_gc_stress, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "dangling", t_dangling, MRB_ARGS_NONE());
+  /* The kinds that the programs both forms run name, as GPU::Native names
+   * them in Spinel. */
+  mrb_define_const(mrb, t, "GPU_CORE_SHAPE", mrb_fixnum_value(GPU_CORE_SHAPE));
+  mrb_define_const(mrb, t, "GPU_CORE_OUT_OF_MEMORY", mrb_fixnum_value(GPU_CORE_OUT_OF_MEMORY));
+  mrb_define_const(mrb, t, "GPU_CORE_NO_MEMORY", mrb_fixnum_value(GPU_CORE_NO_MEMORY));
+  mrb_define_const(mrb, t, "GPU_CORE_KIND_COUNT", mrb_fixnum_value(GPU_CORE_KIND_COUNT));
 }

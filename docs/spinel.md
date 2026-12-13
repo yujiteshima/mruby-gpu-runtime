@@ -120,7 +120,7 @@ The package names are `gpu_runtime`, `gpu_narray`, `gpu_kernel`, `gpu_image` and
 7. **The core owns every message** that reports a device, a shape or a value. The text is then the same in both forms. A message about the Ruby class of an argument is the binding's ([open question 3](#16-open-questions)).
 8. **Host floating-point code is compiled the same way in both forms.** A core source that computes floats on the host (FFT frequencies, twiddle tables, the colormap's limits) starts with a line that switches contraction off (`#pragma STDC FP_CONTRACT OFF` for clang, the `optimize` pragma for GCC). mruby compiles the core with its own flags (`-O3`), and spin compiles it with `cc -O2`, with no way to add a flag. Not checked with GCC; see [risks](#risks).
 9. **One thread**, as today.
-10. **Memory.** A core uses `malloc` and `free`. Running out of host memory is an error value: `GPU_CORE_NO_MEMORY` for a buffer or a pipeline handle, which the binding for mruby raises as `NoMemoryError`, as `mrb_malloc` did there before the core, and `GPU_CORE_OUT_OF_MEMORY` (`GPU::OutOfMemoryError`) elsewhere, as before.
+10. **Memory.** A core uses `malloc` and `free`. Running out of host memory is an error value: `GPU_CORE_NO_MEMORY` for a buffer or a pipeline handle, which the binding for mruby raises as `NoMemoryError`, as `mrb_malloc` did there before the core (mruby's own, which carries no message of the core's; the binding for Spinel raises one without a message, which reads the same: README.md, "The Spinel form"), and `GPU_CORE_OUT_OF_MEMORY` (`GPU::OutOfMemoryError`) elsewhere, as before.
 
 Names: `gpu_core_` for the runtime, `gpu_na_` for narray, `gpu_kn_` for kernel, `gpu_img_` for image, `gpu_cam_` for camera.
 

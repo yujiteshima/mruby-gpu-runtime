@@ -115,12 +115,15 @@ env:
 
   # Programs of SPIN_TEST_DIR, relative to the repository root and separated
   # by spaces, that use only what both forms have. This gem's own suite runs
-  # each of them under mruby as well, and compares the output with the same
-  # .expected that `spin test` compares Spinel's with: the two bindings must
-  # print the same bytes.
+  # each of them under mruby as well, with the mruby it built (this gem and
+  # TEST_GEMS), and compares the output with the same .expected that `spin
+  # test` compares Spinel's with: the two bindings must print the same bytes,
+  # and mruby must exit with status 0. A program may use what a test gem
+  # defines in mruby if SPIN_TEST_DIR defines the same in Ruby for Spinel:
+  # here, GPURuntimeTest (test/capi/src/core_test.c, test/spinel/gpu_runtime_test.rb).
   #
   # Leave it empty (TWIN_TESTS: '') when there are none.
-  TWIN_TESTS: test/spinel/test/gpu_test.rb
+  TWIN_TESTS: test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb
 
   # Whether the tests run once more with GPU_CORE_GC_STRESS=1, which makes the
   # core collect before every creation of a buffer (docs/spinel.md, section
@@ -586,12 +589,18 @@ jobs:
                 failed=$((failed + 1))
                 continue
               fi
-              "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$file" > "$RUNNER_TEMP/twin.out" 2>&1 || true
-              if diff -u "$file.expected" "$RUNNER_TEMP/twin.out"; then
-                echo "same bytes as Spinel: $file"
-              else
+              status=0
+              "$RUNNER_TEMP/mruby/build/host/bin/mruby" "$file" > "$RUNNER_TEMP/twin.out" 2>&1 || status=$?
+              same=true
+              diff -u "$file.expected" "$RUNNER_TEMP/twin.out" || same=false
+              if [ "$status" -ne 0 ]; then
+                echo "::error file=$file::$file exits with status $status under mruby"
+                failed=$((failed + 1))
+              elif [ "$same" = false ]; then
                 echo "::error file=$file::$file prints under mruby what its .expected does not have"
                 failed=$((failed + 1))
+              else
+                echo "same bytes as Spinel: $file"
               fi
             done <<< "$files"
           done

@@ -180,7 +180,11 @@ module GPU
     raise IndexError, message if kind == Native::GPU_CORE_INDEX
     raise RuntimeError, message if kind == Native::GPU_CORE_RUNTIME
     raise SystemCallError.new(message, Native.gpu_core_last_error_errno) if kind == Native::GPU_CORE_IO
-    raise NoMemoryError, message if kind == Native::GPU_CORE_NO_MEMORY
+    # mruby raises its own NoMemoryError here, the one it made when the state
+    # opened, and the core's message is lost: its message is "NoMemoryError"
+    # once mruby has run a GC (README.md, "The Spinel form"). This one is the
+    # same.
+    raise NoMemoryError if kind == Native::GPU_CORE_NO_MEMORY
     if kind == Native::GPU_CORE_CAMERA && defined?(GPU::Camera::Error)
       raise GPU::Camera::Error, message   # gpu_camera.rb defines it
     end

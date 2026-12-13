@@ -421,11 +421,11 @@ What each form has:
 | `GPU.profile`, `GPU.profiling?`, `GPU::Profile` | Yes | Not yet |
 | narray, kernel, image and camera | Yes | Not yet: each gem gets a binding for Spinel in turn |
 
-The two bindings give the same answers because the core decides everything but the Ruby objects: the messages are the core's, and each kind of error becomes the same class in both (`gpu_mrb_raise_last` in `src/gpu_api.c`, `GPU.raise_last` in `gpu_runtime.rb`). Spinel runs no final functions of gems, so the device is shut down in `at_exit`, and a buffer freed after that frees its host memory only.
+The two bindings give the same answers because the core decides everything but the Ruby objects: the messages are the core's, and each kind of error becomes the same class in both (`gpu_mrb_raise_last` in `src/gpu_api.c`, `GPU.raise_last` in `gpu_runtime.rb`). One message is not the core's in either form: a `NoMemoryError`, when the host has no memory for a buffer or a pipeline handle. mruby raises the one it made when the state opened, since making another needs memory, so the core's message is lost. That object's message reads "Out of memory" until mruby's first GC and "NoMemoryError" after it (mruby 3.4.0 and 4.0.0), and a program that the `mruby` command runs starts after that GC. Spinel raises a `NoMemoryError` without a message, which reads "NoMemoryError" too. Spinel runs no final functions of gems, so the device is shut down in `at_exit`, and a buffer freed after that frees its host memory only.
 
 For the binding of another gem, `gpu_runtime.rb` lists the rules. The one that matters most: an object whose buffer handle is passed to a core function is held in a local, in `self` or in an argument until the call returns. The core may start a GC inside the call, and the GC must not free a buffer that the call is using.
 
-[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, and the collect hook. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`), and once more with [the stress switch](#memory-and-the-gc). The program that uses only what both forms have runs under mruby too, and must print the same bytes.
+[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, and the collect hook. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`), and once more with [the stress switch](#memory-and-the-gc). The programs that use only what both forms have, the `GPU` module and every kind of error, run under mruby too, and must print the same bytes.
 
 ## Build and test
 
@@ -450,7 +450,7 @@ cd /path/to/mruby && MRUBY_CONFIG=build_config.rb rake
 
 To run the tests with a GC before every creation of a buffer, as CI does once, set `GPU_CORE_GC_STRESS=1` ([Memory and the GC](#memory-and-the-gc)). The script then says that it does not test the counts of the runtime's GCs.
 
-`test/capi` gives the test script a way to call the C API. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader` with glslang 16.6.0 (see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)). The CI makes these headers again, fails if they differ from the commit, and runs `spirv-val` on them; see [docs/ci-template.md](docs/ci-template.md).
+`test/capi` gives the test script a way to call the C API, and in `core_test.c` the few things of the core that the tests need besides: the error record and the stress switch. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader` with glslang 16.6.0 (see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)). The CI makes these headers again, fails if they differ from the commit, and runs `spirv-val` on them; see [docs/ci-template.md](docs/ci-template.md).
 
 The tests of mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera run on top of this gem as well, in the CI too.
 

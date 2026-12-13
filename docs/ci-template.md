@@ -48,7 +48,7 @@ The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fail
    | `CORE_LIBRARIES` | the libraries your core links against, without `-l` | `vulkan` |
    | `SPIN_TEST_DIR` | the spin application whose `test/*.rb` programs `spin test` runs | `test/spinel` |
    | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `4aba5e87…a916` |
-   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb` |
+   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb` |
    | `GC_STRESS` | whether your own suite and `spin test` run once more with `GPU_CORE_GC_STRESS=1` | `'true'` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
@@ -159,7 +159,7 @@ The `spin test` job, on `ubuntu-24.04` and `ubuntu-24.04-arm`:
 3. runs `spin test` in `SPIN_TEST_DIR`, with `XDG_CACHE_HOME` in the runner's temporary directory, and fails if a program fails, or skips itself while `FAIL_ON_SKIP` is `'true'`
 4. with `GC_STRESS`, runs `spin test` once more with `GPU_CORE_GC_STRESS=1`. It builds nothing again, runs every program, and fails if a program fails, or skips itself for a reason that does not name `GPU_CORE_GC_STRESS` while `FAIL_ON_SKIP` is `'true'`
 
-`TWIN_TESTS` lists the programs that use only what both forms have. The `Test` job of the gem's own suite runs each with the mruby it has built, and compares the output with the same `.expected`. A program that prints anything else under mruby fails the job, so the two bindings cannot drift apart unnoticed.
+`TWIN_TESTS` lists the programs that use only what both forms have. The `Test` job of the gem's own suite runs each with the mruby it has built (the gem and `TEST_GEMS`), and compares the output with the same `.expected`. A program that prints anything else under mruby, or that mruby ends with a status other than 0, fails the job, so the two bindings cannot drift apart unnoticed. A program may use what a test gem defines in mruby when `SPIN_TEST_DIR` defines the same in Ruby for Spinel: here `errors_test.rb` raises every kind of error through `GPURuntimeTest.fail_then_raise`, which `test/capi/src/core_test.c` defines for mruby and `test/spinel/gpu_runtime_test.rb` for Spinel.
 
 A gem without a binding for Spinel sets `SPIN_TEST_DIR: ''` and `TWIN_TESTS: ''`, which skips the steps.
 
