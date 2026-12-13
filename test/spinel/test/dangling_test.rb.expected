@@ -1,0 +1,3 @@
+the new buffer has a record of its own: true
+the new buffer has a device buffer of its own: true
+the old handle does not read as the new buffer: true

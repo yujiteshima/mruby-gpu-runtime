@@ -1,6 +1,7 @@
 /* capi_test.c -- Ruby bindings over the gpu_rt_ functions, for
  * test/runtime_test.rb. Everything here uses gpu_runtime.h and nothing else
- * of the runtime, the way a GPU gem does.
+ * of the runtime, the way a GPU gem does. (core_test.c, the rest of this
+ * gem, is what the tests need from the core itself.)
  */
 #include <gpu_runtime.h>
 #include <mruby/array.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core_test.h"
 #include "axpy_spv.h"   /* c = a * s + b: 3 buffers, push { uint n; float s; } */
 #include "inc_spv.h"    /* a += 1:        1 buffer,  push { uint n; }          */
 #include "blend_spv.h"  /* o = (a*w.x + b*w.y + c*w.z + w.w) * scale + offset[i % 4]:
@@ -779,6 +781,7 @@ void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, t, "widen", t_widen, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, t, "device_env", t_device_env, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "open_and_close_state", t_open_and_close_state, MRB_ARGS_NONE());
+  core_test_init(mrb, t);
 
   struct RClass *buf = mrb_define_class_under(mrb, t, "Buffer", mrb->object_class);
   MRB_SET_INSTANCE_TT(buf, MRB_TT_CDATA);

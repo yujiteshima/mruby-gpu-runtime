@@ -16,6 +16,7 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 - The device can be chosen, and `GPU.info[:features]` says what it can do; see [Devices and features](#devices-and-features).
 - `GPU.profile { ... }` shows where the time of a block goes, as a table and as a trace for Perfetto; see [Profiling](#profiling).
 - The Vulkan code is a core in plain C, with no mruby header and with its errors as values, under the binding for mruby; see [The core](#the-core).
+- The same core runs under Spinel, with a binding in Ruby: the `GPU` module, its errors and the GC for device memory, but not the profiler yet; see [The Spinel form](#the-spinel-form).
 
 ## What it will provide
 
@@ -180,6 +181,11 @@ The runtime starts a full GC in two places, both when a buffer is created:
 - **Large arrays.** When a new buffer is larger than a quarter of the threshold, the threshold counts as four times that buffer for this creation, and at most as half the heap. So at most one creation in four starts a GC, however large the arrays are. Without this, arrays larger than half the threshold (62 MiB on the Pi, a 4096x4096 float32 image) would start a full GC at every creation.
 - **The batch.** A buffer that a recorded dispatch still uses is not freed when the GC collects it, but after the batch has run. After a failed allocation, the runtime therefore runs the batch if any such buffer waits. After an early GC, it runs the batch only when the buffers that wait hold a threshold's worth: the temporaries of the expression being evaluated are usually among them, and running the batch for those few would cut every batch short. What still waits is freed at the next sync point. `GPU.profile` shows a batch run for this reason as a wait with the reason `:memory`. It is one more early sync point, like a full batch. The profile does not show the host time of the GC itself.
 - **What the GC frees** is what nothing reaches, as always. In a gem's C code, the objects made since the function was called are in mruby's GC arena, the arguments and `self` are on the VM stack, and a buffer that is not wrapped yet is not a GC object. So `gpu_rt_buffer_create` frees nothing that its caller still uses, as long as the caller keeps the object of each buffer reachable, which `gpu_rt_buffer_get` already asks for. A gem that restores the GC arena itself must keep its buffers reachable some other way. The GC runs between two allocations, never during one.
+- **The stress switch.** With the environment variable `GPU_CORE_GC_STRESS=1`, a full GC also runs before every creation of a buffer, in both forms. A gem, or a binding for Spinel, that leaves the object of a buffer in use unreachable then frees that buffer at once, and its tests fail every time instead of once in many runs. Two more rules make such a buffer fail where it is used. Without them, the creation that freed it would hand its host record and its device buffer straight to the new buffer, and the old handle would read the new buffer without an error:
+  - **What this GC frees goes back to the device, not to the pool.** So the creation that ran the GC cannot take the device buffer that the GC has just freed. A buffer that the pending batch still uses goes to the device after the batch has run. What the program frees itself, with a GC of its own (`GC.start`, or one that mruby or Spinel starts) or by releasing a buffer, goes to the pool as it does without the switch.
+  - **Freed records are kept.** The host record behind a buffer's handle is not freed: it is filled with a fixed pattern and kept until the device shuts down. A handle used after its buffer was freed then reads a size, a shape and a dtype that no buffer has, never those of a newer buffer. Its Vulkan handles hold the pattern too. On the Mac, a map with it, or a dispatch that binds it as a storage buffer, crashes in the Vulkan driver. A dispatch that binds it as a uniform buffer is refused instead, as a buffer that was not created for that use, because the pattern's usage bits name storage alone. Each buffer freed while the switch is on costs about 130 bytes of host memory until then (the record, 120 bytes on a 64-bit host, and a pointer to it).
+  - These GCs are not counted in `GPU.memory[:gc_runs]`. But they free buffers sooner, and what they free never reaches the pool, so the counts of the runtime's GCs and of the pool are not what they are without the switch. In this gem's tests, the retry test creates 50 buffers that nothing holds under a limit of 8: without the switch, the GCs that the limit starts free them into the pool, and 42 of the 50 come from there. With the switch, the GC before each creation frees the buffer before it and gives it to the device, so the limit is never reached, nothing enters the pool, and none come from it.
+  - The variable is read when the device starts. CI runs this gem's tests once with it.
 - **`GC.disable`** also stops the GCs that the runtime starts, and so does a block of `ObjectSpace.each_object` while it runs. No GC is counted then. A failed allocation still runs the batch if freed buffers wait for it, is tried once more, and then raises.
 - **The cost** is one full GC for each threshold's worth of new buffers, or one for every four buffers when they are large. In the loop above that is one GC in about 8 rounds on the Raspberry Pi 5, and one in 16 on the Mac. A full GC of that small program takes about 0.03 ms on the Pi and under 0.01 ms on the Mac, against 55 ms and 0.7 ms for a round, so the loop is not measurably slower than with `GC.start` written by hand. The GC's time grows with the number of Ruby objects that are alive, not with the bytes of the buffers. With the threshold turned off (`GPU.gc_threshold = 0`) the loop still runs on the Pi, by the second rule alone, but it fills the heap each time and is three times slower.
 
@@ -212,7 +218,7 @@ What it does for a frame of [Example 1](https://github.com/yujiteshima/mruby-gpu
 | Buffers that the device created, of 24,002 in 2000 frames | 24,002 | 363 |
 | The most device memory held | 131.7 MB | 131.7 MB |
 
-Without the pool, a GC freed some hundreds of buffers at once, each with a call into the kernel, and the frame in which that happened took about 40 ms longer. Most of those GCs were mruby's own: the runtime started 6 in 2000 frames. With the pool a GC only moves the buffers to the pool. The slowest frames of a run are not faster, though. They are blocked while the example writes its PNG file, with the usual CPU time, with and without the pool: single frames of 100 to 320 ms without it, and with it also bursts of 10 to 20 frames of 125 to 520 ms each, and single frames of more than a second. Why the file blocks, and why it did so for longer in the runs with the pool, was not found.
+Without the pool, a GC freed some hundreds of buffers at once, each with a call into the kernel, and the frame in which that happened took about 40 ms longer. Most of those GCs were mruby's own: the runtime started 6 in 2000 frames. With the pool a GC only moves the buffers to the pool. The slowest frames of a run are not faster, though. They are blocked while the example writes its PNG file, with the usual CPU time, with and without the pool: single frames of 100 to 320 ms without it, and with it also bursts of 10 to 20 frames of 125 to 520 ms each, and single frames of more than a second. The cause is the SD card, not the pool: `write_png` truncates the file, and ext4 makes the truncation wait until the previous frame's PNG has been written to the card. In runs that took turns in ABBA order, 19 frames took more than 100 ms with the pool and 22 without it, in 13,991 frames each. The runs above took turns ABAB, with the pool first in each pair ([mruby-gpu-examples#11](https://github.com/yujiteshima/mruby-gpu-examples/issues/11)).
 
 `GPU.memory` reports what the buffers hold and what the runtime did. This is Example 1 on the Raspberry Pi 5 after 600 frames:
 
@@ -392,6 +398,35 @@ The core decides when a GC must run for device memory ([Memory and the GC](#memo
 
 The CI builds the core alone, with gcc and clang, `-Wall -Werror` and no mruby include path, and links it with nothing but the Vulkan loader; see `Build the core alone` in [docs/ci-template.md](docs/ci-template.md).
 
+## The Spinel form
+
+[Spinel](https://github.com/matz/spinel) compiles a Ruby program ahead of time into one executable. This repository is a spin package as well as an mrbgem: `spin.toml` makes it the package `gpu_runtime`, and `require "gpu_runtime"` loads [`gpu_runtime.rb`](gpu_runtime.rb), the binding for Spinel. It declares the core's functions with `ffi_func` and defines the `GPU` module over them in Ruby. spin compiles the core, `src/core/`, and never the binding for mruby. The design is in [docs/spinel.md](docs/spinel.md).
+
+```toml
+# spin.toml of an application
+[dependencies]
+gpu_runtime = { git = "https://github.com/yujiteshima/mruby-gpu-runtime" }
+```
+
+What each form has:
+
+| | mruby | Spinel |
+|---|---|---|
+| `GPU.info`, `GPU.device_name`, `GPU.devices`, `GPU.device=` | Yes | Yes |
+| `GPU.sync`, `GPU.pending`, `GPU.sync_mode`, `GPU.sync_mode=` | Yes | Yes |
+| `GPU.memory`, `GPU.gc_threshold=`, `GPU.memory_limit=`, `GPU.pool_limit=` | Yes | Yes |
+| `GPU::Error` and its subclasses | Yes | Yes: the same classes, the same messages |
+| Buffers and pipelines, for the other gems | The C API, `include/gpu_runtime.h` | `GPU::Native`, the core's functions, and `GPU.raise_last` |
+| A GC for device memory ([Memory and the GC](#memory-and-the-gc)) | `mrb_full_gc` | `GC.start`, from an `ffi_callback` |
+| `GPU.profile`, `GPU.profiling?`, `GPU::Profile` | Yes | Not yet |
+| narray, kernel, image and camera | Yes | Not yet: each gem gets a binding for Spinel in turn |
+
+The two bindings give the same answers because the core decides everything but the Ruby objects: the messages are the core's, and each kind of error becomes the same class in both (`gpu_mrb_raise_last` in `src/gpu_api.c`, `GPU.raise_last` in `gpu_runtime.rb`). One message is not the core's in either form: a `NoMemoryError`, when the host has no memory for a buffer or a pipeline handle. mruby raises the one it made when the state opened, since making another needs memory, so the core's message is lost. That object's message reads "Out of memory" until mruby's first GC and "NoMemoryError" after it (mruby 3.4.0 and 4.0.0), and a program that the `mruby` command runs starts after that GC. Spinel raises a `NoMemoryError` without a message, which reads "NoMemoryError" too. Spinel runs no final functions of gems, so the device is shut down in `at_exit`, and a buffer freed after that frees its host memory only.
+
+For the binding of another gem, `gpu_runtime.rb` lists the rules. The one that matters most: an object whose buffer handle is passed to a core function is held in a local, in `self` or in an argument until the call returns. The core may start a GC inside the call, and the GC must not free a buffer that the call is using.
+
+[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, and the collect hook. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`), and once more with [the stress switch](#memory-and-the-gc). The programs that use only what both forms have, the `GPU` module and every kind of error, run under mruby too, and must print the same bytes.
+
 ## Build and test
 
 To build this gem on its own, add it to `build_config.rb`:
@@ -413,7 +448,9 @@ cd /path/to/mruby && MRUBY_CONFIG=build_config.rb rake
 ./build/host/bin/mruby /path/to/mruby-gpu-runtime/test/runtime_test.rb   # ALL TESTS PASSED
 ```
 
-`test/capi` gives the test script a way to call the C API. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader` with glslang 16.6.0 (see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)). The CI makes these headers again, fails if they differ from the commit, and runs `spirv-val` on them; see [docs/ci-template.md](docs/ci-template.md).
+To run the tests with a GC before every creation of a buffer, as CI does once, set `GPU_CORE_GC_STRESS=1` ([Memory and the GC](#memory-and-the-gc)). The script then says that it does not test the counts of the runtime's GCs.
+
+`test/capi` gives the test script a way to call the C API, and in `core_test.c` the few things of the core that the tests need besides: the error record and the stress switch. Without it, the script tests the `GPU` module only, and says that it skipped the rest. Its shaders are committed as SPIR-V (`test/capi/src/*_spv.h`); after editing one, run `make -C test/capi/shader` with glslang 16.6.0 (see [Shaders in a GPU gem](#shaders-in-a-gpu-gem)). The CI makes these headers again, fails if they differ from the commit, and runs `spirv-val` on them; see [docs/ci-template.md](docs/ci-template.md).
 
 The tests of mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera run on top of this gem as well, in the CI too.
 

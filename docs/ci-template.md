@@ -20,10 +20,13 @@ Every suite runs on every mruby version and runner. Each job:
 
 The job summary shows the test counts of each job.
 
-Two more jobs run once, not per suite:
+Three more jobs run once, not per suite:
 
 - `Check the SPIR-V` makes the SPIR-V the repository ships (`SPIRV_FILES`) again from the shader sources (`SHADER_BUILD`), with a fixed glslang release, and fails if the result differs from what is committed. Then it runs `spirv-val` on that SPIR-V and fails if a module is rejected.
 - `Build the core alone` compiles the gem's core (`CORE_SOURCES`) with gcc and with clang, with `-Wall -Werror` and no mruby include path, and links it by itself (`CORE_LIBRARIES`).
+- `spin test` builds Spinel at a pinned commit (`SPINEL_COMMIT`) and runs the programs of the gem's binding for Spinel (`SPIN_TEST_DIR`) on lavapipe, x64 and arm64.
+
+The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fails unless they print what `spin test` expects of Spinel. With `GC_STRESS`, the gem's own suite and `spin test` run once more with a GC before every creation of a buffer.
 
 ## How to copy it
 
@@ -43,6 +46,10 @@ Two more jobs run once, not per suite:
    | `GLSLANG_SHA256` | the sha256 of that release's Linux x86_64 tarball | `2c34071f…191ce` |
    | `CORE_SOURCES` | the C files of your core, which must build with nothing of mruby | `src/core/*.c` |
    | `CORE_LIBRARIES` | the libraries your core links against, without `-l` | `vulkan` |
+   | `SPIN_TEST_DIR` | the spin application whose `test/*.rb` programs `spin test` runs | `test/spinel` |
+   | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `4aba5e87…a916` |
+   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb` |
+   | `GC_STRESS` | whether your own suite and `spin test` run once more with `GPU_CORE_GC_STRESS=1` | `'true'` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
 3. Nothing else needs to change. The matrix of mruby versions and runners is in the `test` job, if you need a different one.
@@ -58,6 +65,8 @@ To show the test counts in the job summary, also print a line that starts with `
 A test script can leave tests out and still print `ALL TESTS PASSED`. `test/runtime_test.rb` does this for the C API tests in a build without `test/capi`, and prints a line that starts with `SKIP`. With `FAIL_ON_SKIP: 'true'`, the gem's own suite fails when the output has such a line, so the CI cannot pass without those tests.
 
 Set it to `'false'` if your script skips tests on purpose on lavapipe, for example a test that needs a limit lavapipe does not have. The `DOWNSTREAM` suites never check for `SKIP` lines, because their scripts belong to other gems.
+
+With `'true'`, the first `spin test` also fails when a program skips itself (exit status 77). Only the run with `GPU_CORE_GC_STRESS=1` may skip one, and only for the switch: it fails when the reason a program gives (the line `skip <program>: <reason>`) does not name `GPU_CORE_GC_STRESS`. See `GC_STRESS`.
 
 ### `TEST_GEMS`
 
@@ -138,6 +147,38 @@ for f in src/core/*.c; do cc -std=gnu99 -O2 -Wall -Werror -Isrc/core -c "$f" -o 
 echo 'int main(void) { return 0; }' > /tmp/core-main.c
 cc /tmp/core-main.c /tmp/gpu_*.o -lvulkan -o /tmp/core-alone
 ```
+
+### `SPIN_TEST_DIR`, `SPINEL_COMMIT` and `TWIN_TESTS`
+
+The binding for Spinel is tested with `spin test`, which compiles each `test/*.rb` of the directory it runs in and compares the program's output with its `test/*.rb.expected`. `SPIN_TEST_DIR` is such a directory: a spin application whose `spin.toml` names the repository root as a path dependency, so the programs run this checkout. A gem's mruby tests stay in `test/*.rb`, where `spin test` at the root would take them for its own, so the application has a directory of its own (`test/spinel` here, with its programs in `test/spinel/test/`).
+
+The `spin test` job, on `ubuntu-24.04` and `ubuntu-24.04-arm`:
+
+1. installs the toolchain, the Vulkan loader's development files and lavapipe
+2. restores Spinel from the cache, keyed by `SPINEL_COMMIT`, the OS, the architecture and a hash of how Spinel is built: the job's `SPINEL_RUBY` and `SPINEL_BUILD`. On a miss it runs `SPINEL_BUILD` with Ruby `SPINEL_RUBY` (3.4; building Spinel needs Prism, which Ubuntu's Ruby 3.2 lacks): it clones `https://github.com/matz/spinel` at that commit, runs `make deps && make && make install`, and the installed tree is cached. The installed tree, not the build tree's `bin/` and `lib/`: the compiler also reads `builtins/` and `packages/`. A change to either variable changes the key, so the next run builds Spinel again instead of restoring one built the old way
+3. runs `spin test` in `SPIN_TEST_DIR`, with `XDG_CACHE_HOME` in the runner's temporary directory, and fails if a program fails, or skips itself while `FAIL_ON_SKIP` is `'true'`
+4. with `GC_STRESS`, runs `spin test` once more with `GPU_CORE_GC_STRESS=1`. It builds nothing again, runs every program, and fails if a program fails, or skips itself for a reason that does not name `GPU_CORE_GC_STRESS` while `FAIL_ON_SKIP` is `'true'`
+
+`TWIN_TESTS` lists the programs that use only what both forms have. The `Test` job of the gem's own suite runs each with the mruby it has built (the gem and `TEST_GEMS`), and compares the output with the same `.expected`. A program that prints anything else under mruby, or that mruby ends with a status other than 0, fails the job, so the two bindings cannot drift apart unnoticed. A program may use what a test gem defines in mruby when `SPIN_TEST_DIR` defines the same in Ruby for Spinel: here `errors_test.rb` raises every kind of error through `GPURuntimeTest.fail_then_raise`, which `test/capi/src/core_test.c` defines for mruby and `test/spinel/gpu_runtime_test.rb` for Spinel.
+
+A gem without a binding for Spinel sets `SPIN_TEST_DIR: ''` and `TWIN_TESTS: ''`, which skips the steps.
+
+Move `SPINEL_COMMIT` in a pull request of its own: the first run after a move builds Spinel (6.5 minutes on these runners, on 2026-12-13), and later runs restore it from the cache.
+
+### `GC_STRESS`
+
+With `GPU_CORE_GC_STRESS=1` in the environment, the runtime's core runs the collect hook, a full GC, before every creation of a buffer (README.md, "Memory and the GC"). A binding that leaves the object of a buffer in use unreachable then frees it at once. Without the switch it frees it only when a GC happens to run inside the call. This is the check of the ownership rule in [docs/spinel.md](spinel.md), section 5.
+
+With `GC_STRESS: 'true'`:
+
+- the gem's own suite runs its test script a second time, with the variable, and fails as the first run does. The `DOWNSTREAM` suites do not run twice.
+- `spin test` runs a second time, with the variable.
+
+What these GCs free goes back to the device, not to the pool, and the host record of every buffer freed while the switch is on is kept, filled with a fixed pattern, until the device shuts down. So a handle that a binding uses after its buffer was freed does not read the next buffer, as it could if the record and the device buffer came straight back to the creation that freed them (`test/spinel/test/dangling_test.rb`).
+
+These GCs free buffers sooner, and what they free never reaches the pool, so a test that counts the core's GCs or the pool's hits cannot expect the same numbers. `test/runtime_test.rb` notices that a buffer nothing holds is freed at once, and then does not test those counts; where the pool's counts change, it asks the core whether the switch is on (`GPURuntimeTest.gc_stress?`). A Spinel program asks the core (`GPU_CORE_MEMORY_GC_STRESS`) and skips itself with exit status 77, as `test/spinel/test/collect_test.rb` does. The reason it prints must name `GPU_CORE_GC_STRESS`, or the run fails (see `FAIL_ON_SKIP`).
+
+Set it to `'false'` when the gem's tests create no buffers.
 
 ### `DOWNSTREAM`
 

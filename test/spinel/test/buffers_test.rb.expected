@@ -1,0 +1,34 @@
+== a buffer
+24
+float32
+2
+2 3 0 0 0
+6
+1
+0
+7
+== bytes in and out
+-2 -1 0 1 2 3
+0
+== dtypes
+0 float32 4
+1 uint8 1
+2 uint16 2
+3 int32 4
+4 unknown 0
+1 10
+3 6
+== errors from the core
+ArgumentError: gpu_rt_buffer_create: 9 is not a dtype
+ArgumentError: gpu_rt_buffer_create: 5 dimensions, and a buffer has at most 4
+ArgumentError: gpu_rt_buffer_create: 10 bytes is not a whole number of float32 elements (4 bytes each)
+ArgumentError: gpu_rt_buffer_create: size is 24 bytes, but shape [4, 3] of float32 is 48 bytes
+ArgumentError: gpu_rt_buffer_create: size is 16 bytes, but shape [2, 0] of int32 is 0 bytes
+nothing raised
+ArgumentError: gpu_rt_buffer_create: usage 0 is not a combination of GPU_RT_BUFFER_ bits
+GPU::CompileError: gpu_rt_pipeline_create(half a word): the SPIR-V size check failed: the code is empty or not a whole number of 32-bit words (VkResult 0)
+== the pool
+1
+1
+0
+3

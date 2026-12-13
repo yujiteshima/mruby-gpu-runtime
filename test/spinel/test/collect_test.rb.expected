@@ -1,0 +1,14 @@
+== 2000 rounds of two buffers, a collection every 16 buffers
+alive before: 0
+most buffers alive: 16
+most memory, in buffers: 16
+collections the core started: 249
+retries: 0
+alive after the loop: 16
+alive after GC.start: 0
+== a limit of 16 buffers
+GPU::OutOfMemoryError after 16 buffers
+creating a buffer of 4096 bytes: GPU.memory_limit is <16 buffers> bytes, and <16 buffers> bytes are in use by 16 buffers
+alive: 16, of them kept: 16
+alive after GC.start: 0
+a buffer fits again: 4096 bytes
