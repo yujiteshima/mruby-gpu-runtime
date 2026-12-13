@@ -39,6 +39,9 @@ puts GPU.sync_mode.inspect
 puts error_of { GPU.sync_mode = :fast }
 puts error_of { GPU.sync_mode = 1 }
 puts error_of { GPU.sync_mode = nil }
+puts error_of { GPU.sync_mode = :"de ferred" }
+puts error_of { GPU.sync_mode = "" }
+puts error_of { GPU.sync_mode = 1.5 }
 puts GPU.sync_mode.inspect
 
 puts "== memory settings"
@@ -48,6 +51,13 @@ puts error_of { GPU.memory_limit = 0 }
 puts error_of { GPU.memory_limit = "1 GiB" }
 puts error_of { GPU.memory_limit = -4096 }
 puts error_of { GPU.pool_limit = :none }
+puts error_of { GPU.gc_threshold = true }
+puts error_of { GPU.pool_limit = 1.0 }
+# An Integer that int64_t cannot hold is no number of bytes to mruby.
+puts error_of { GPU.gc_threshold = 2**64 }
+puts error_of { GPU.memory_limit = 2**63 }
+puts error_of { GPU.pool_limit = -(2**64) }
+puts GPU.memory[:gc_threshold] == 2**64
 GPU.gc_threshold = 65536
 GPU.memory_limit = 1 << 30
 GPU.pool_limit = 0
@@ -89,7 +99,15 @@ GPU.device = index
 GPU.device = info[:device]
 puts error_of { GPU.device = 1.5 }
 puts error_of { GPU.device = :first }
+puts error_of { GPU.device = true }
+puts error_of { GPU.device = 2**64 }
+puts error_of { GPU.device = -(2**64) }
+puts error_of { GPU.device = nil }
 # The message goes on with the machine's devices.
+puts error_of { GPU.device = -1 }.split(" The devices are:")[0]
+puts error_of { GPU.device = 99 }.split(" The devices are:")[0]
+# A name that would match the device's if C ended it at the NUL.
+puts error_of { GPU.device = info[:device][0, 3] + "\0zzz" }
 begin
   GPU.device = "a device this machine does not have"
 rescue ArgumentError => e

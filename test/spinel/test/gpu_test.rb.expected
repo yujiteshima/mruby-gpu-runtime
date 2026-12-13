@@ -14,6 +14,9 @@ nil
 ArgumentError: GPU.sync_mode must be :deferred or :eager, got :fast
 TypeError: 1 is not a symbol nor a string
 TypeError: nil is not a symbol nor a string
+ArgumentError: GPU.sync_mode must be :deferred or :eager, got :de ferred
+ArgumentError: GPU.sync_mode must be :deferred or :eager, got :
+TypeError: 1.5 is not a symbol nor a string
 :deferred
 == memory settings
 TypeError: GPU.gc_threshold= takes a number of bytes (Integer) or nil, got Float
@@ -22,6 +25,12 @@ ArgumentError: GPU.memory_limit= takes a number of bytes above 0, or nil
 TypeError: GPU.memory_limit= takes a number of bytes (Integer) or nil, got String
 ArgumentError: GPU.memory_limit= takes a number of bytes, and -4096 is negative
 TypeError: GPU.pool_limit= takes a number of bytes (Integer) or nil, got Symbol
+TypeError: GPU.gc_threshold= takes a number of bytes (Integer) or nil, got TrueClass
+TypeError: GPU.pool_limit= takes a number of bytes (Integer) or nil, got Float
+TypeError: GPU.gc_threshold= takes a number of bytes (Integer) or nil, got Integer
+TypeError: GPU.memory_limit= takes a number of bytes (Integer) or nil, got Integer
+TypeError: GPU.pool_limit= takes a number of bytes (Integer) or nil, got Integer
+false
 bytes buffers peak_bytes heap_bytes gc_threshold gc_runs gc_retries limit pool_bytes pool_buffers pool_limit pool_hits pool_misses
 65536
 1073741824
@@ -46,5 +55,12 @@ true
 index name type
 TypeError: GPU.device= takes an index (Integer), a name (String) or nil, got Float
 TypeError: GPU.device= takes an index (Integer), a name (String) or nil, got Symbol
+TypeError: GPU.device= takes an index (Integer), a name (String) or nil, got TrueClass
+TypeError: GPU.device= takes an index (Integer), a name (String) or nil, got Integer
+TypeError: GPU.device= takes an index (Integer), a name (String) or nil, got Integer
+nothing raised
+ArgumentError: GPU.device = -1: no Vulkan device has this index.
+ArgumentError: GPU.device = 99: no Vulkan device has this index.
+ArgumentError: string contains null byte
 ArgumentError: GPU.device = "a device this machine does not have": no Vulkan device has this name.
 true

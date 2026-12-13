@@ -258,9 +258,12 @@ module GPU
     r = 0
     if choice.nil?
       r = Native.gpu_core_device_choose(0, 0, nil)
-    elsif choice.is_a?(Integer)
+    elsif choice.is_a?(Integer) && int64?(choice)
       r = Native.gpu_core_device_choose(1, choice, nil)
     elsif choice.is_a?(String)
+      # The name goes to C, which would end it at the NUL. mruby refuses it
+      # with this error (mrb_string_value_cstr).
+      raise ArgumentError, "string contains null byte" if choice.include?("\0")
       r = Native.gpu_core_device_choose(0, 0, choice)
     else
       raise TypeError,
@@ -325,11 +328,20 @@ module GPU
     }
   end
 
+  # Whether an Integer fits the int64_t of the core's functions. A larger one
+  # is a bigint, which the binding for mruby does not take as an Integer
+  # (mrb_integer_p): it raises the TypeError that any other class gets, and
+  # so does this binding.
+  def self.int64?(n)
+    n >= -9223372036854775807 - 1 && n <= 9223372036854775807
+  end
+  private_class_method :int64?
+
   # The argument of GPU.gc_threshold=, GPU.memory_limit= and GPU.pool_limit=:
   # nil, or a number of bytes that is not negative. -1 for nil.
   def self.bytes_arg(name, bytes)
     return -1 if bytes.nil?
-    unless bytes.is_a?(Integer)
+    unless bytes.is_a?(Integer) && int64?(bytes)
       raise TypeError, "#{name} takes a number of bytes (Integer) or nil, got #{bytes.class}"
     end
     raise ArgumentError, "#{name} takes a number of bytes, and #{bytes} is negative" if bytes < 0
