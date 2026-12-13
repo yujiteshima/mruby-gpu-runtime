@@ -1,9 +1,10 @@
 /* core_test.c -- what the tests need from the core itself.
  *
  * capi_test.c uses gpu_runtime.h and nothing else, the way a GPU gem does.
- * This file goes past it on purpose, to the core (gpu_core.h) and to the
- * function that raises the core's failures in the binding for mruby
- * (gpu_mrb_raise_last). It serves two kinds of test:
+ * This file goes past it on purpose, to the core (gpu_core.h): it records
+ * failures and reads the record and the core's statistics, which a gem does
+ * not need to. It raises the core's failures as every binding does, with
+ * gpu_mrb_raise_last from gpu_runtime.h. It serves two kinds of test:
  *
  *   - The programs that both forms run (test/spinel/test/errors_test.rb):
  *     test/spinel/gpu_runtime_test.rb defines the same functions and
@@ -11,8 +12,8 @@
  *     the same in mruby and in Spinel.
  *   - The tests of the stress switch in test/runtime_test.rb.
  *
- * No gem should copy it: the core and gpu_mrb_raise_last are not part of
- * the C API.
+ * How a gem with a core uses the core and the two functions of
+ * gpu_runtime.h, "A gem with a core", is binding_test.c.
  */
 #include "core_test.h"
 #include <gpu_core.h>
@@ -21,9 +22,6 @@
 #include <mruby/class.h>
 #include <mruby/string.h>
 #include <errno.h>
-
-/* src/gpu_internal.h, which is not installed. */
-mrb_noreturn void gpu_mrb_raise_last(mrb_state *mrb);
 
 /* GPURuntimeTest.fail_then_raise(kind, format, a = "", b = "", c = "")
  * Records a failure with gpu_core_fail, as the core records its own, and

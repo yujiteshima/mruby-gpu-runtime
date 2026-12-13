@@ -26,25 +26,12 @@ extern const struct mrb_data_type gpu_buffer_type;
 /* The context handle is the singleton. */
 struct gpu_rt_context { GpuCtx *ctx; };
 
-/* Raise what the core's last error stands for, with its message:
- *
- *   GPU_CORE_ERROR and unknown kinds   GPU::Error
- *   GPU_CORE_DEVICE ... SHAPE          GPU::DeviceError ... GPU::ShapeError
- *   GPU_CORE_ARGUMENT                  ArgumentError
- *   GPU_CORE_TYPE, RANGE, INDEX        TypeError, RangeError, IndexError
- *   GPU_CORE_RUNTIME                   RuntimeError
- *   GPU_CORE_IO                        SystemCallError (mrb_sys_fail), with its errno
- *   GPU_CORE_CAMERA                    GPU::Camera::Error, or GPU::Error without the gem
- *   GPU_CORE_NO_MEMORY                 NoMemoryError: mruby's own, as mrb_malloc raises it
- *
- * Call it right after the failing call: the record holds one failure. */
-mrb_noreturn void gpu_mrb_raise_last(mrb_state *mrb);
-
-/* The core's collect hook runs a full GC of this state (gpu_runtime.c).
- * The gem's init sets it, gpu_rt_buffer_create sets it again for the state
- * that asks for a buffer, and the gem's final forgets it when that state
- * closes. */
-void gpu_mrb_collect_for(mrb_state *mrb);
+/* gpu_mrb_raise_last (gpu_api.c) and gpu_mrb_collect_for (gpu_runtime.c)
+ * are in gpu_runtime.h, "A gem with a core": the bindings of other gems call
+ * them too. The core's collect hook runs a full GC of the state that
+ * gpu_mrb_collect_for named last. The gem's init names its state,
+ * gpu_rt_buffer_create names the state that asks for a buffer, and the
+ * gem's final forgets the state that closes. */
 
 /* Raise GPU::Error or one of its subclasses with a fixed message. */
 #define GPU_RAISE(mrb, kind, msg) mrb_raise((mrb), gpu_rt_error_class((mrb), (kind)), (msg))

@@ -164,8 +164,9 @@ module GPU
 
   # Raise the core's last error. Call it only after a core function reported
   # a failure (NULL, nil or -1). This is the one place in the Spinel form where
-  # a kind becomes a class, as gpu_mrb_raise_last (src/gpu_api.c) is in the
-  # mruby form, and the two tables give the same classes.
+  # a kind becomes a class, as gpu_mrb_raise_last (src/gpu_api.c, declared in
+  # include/gpu_runtime.h) is in the mruby form, and the two tables give the
+  # same classes.
   def self.raise_last
     kind = Native.gpu_core_last_error_kind
     message = Native.gpu_core_last_error_message

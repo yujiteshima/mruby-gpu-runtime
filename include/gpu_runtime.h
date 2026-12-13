@@ -52,7 +52,10 @@
  *
  * ---- Conventions ----
  *
- *  - Every name starts with gpu_rt_ (GPU_RT_ for macros and enumerators).
+ *  - Every name starts with gpu_rt_ (GPU_RT_ for macros and enumerators),
+ *    but for the two functions of "A gem with a core", at the end, which
+ *    start with gpu_mrb_: they are for gems that call the runtime's core
+ *    (src/core/gpu_core.h), and docs/spinel.md names them so.
  *  - `mrb` is the first parameter of every function. Then comes the object the
  *    function works on, then its inputs, and outputs come last.
  *  - A function raises a Ruby exception when it fails, so it does not return
@@ -87,7 +90,13 @@ extern "C" {
  * The version of this header, not of the gem. The major number changes when
  * existing code stops compiling or changes meaning, the minor number when
  * something is added. While the major number is 0 the API is still settling,
- * and any minor number may break. */
+ * and any minor number may break.
+ *
+ * One addition kept the number: the two functions of "A gem with a core"
+ * came in 0.1. While the major number is 0, gpu_rt_require() asks for the
+ * minor number exactly, so 0.2 would have stopped every gem written for 0.1,
+ * which these functions change nothing for. A gem that calls them and is
+ * built with a runtime that lacks them does not link. */
 #define GPU_RT_API_VERSION_MAJOR 0
 #define GPU_RT_API_VERSION_MINOR 1
 #define GPU_RT_MAKE_VERSION(major, minor) (((major) << 16) | (minor))
@@ -529,6 +538,67 @@ void gpu_rt_buffer_sync(mrb_state *mrb, gpu_rt_buffer *buf);
 
 /* Dispatches recorded and not yet run (GPU.pending). */
 uint32_t gpu_rt_pending(mrb_state *mrb, gpu_rt_context *ctx);
+
+/* ---- A gem with a core ----
+ *
+ * A gem in two forms, for mruby and for Spinel (docs/spinel.md), keeps its
+ * operations in a core of plain C that calls the runtime's core
+ * (<gpu_core.h>, on the include path of every gem that depends on this one,
+ * as this header is). That core
+ * creates its buffers with gpu_core_buffer_create(), and reports a failure
+ * as a value: NULL or -1, with the reason in the last-error record that
+ * gpu_core_fail() fills. The gem's binding for mruby calls its core, and
+ * needs the two functions below from this binding to do what the gpu_rt_
+ * functions do for themselves. A gem written on the gpu_rt_ functions alone
+ * needs neither. */
+
+/* Raise what the core's last error stands for, with its message: the class
+ * that a gpu_rt_ function raises for the same failure.
+ *
+ *   GPU_CORE_ERROR, and a kind it does not know   GPU::Error
+ *   GPU_CORE_DEVICE ... GPU_CORE_SHAPE            GPU::DeviceError ... GPU::ShapeError
+ *   GPU_CORE_ARGUMENT                             ArgumentError
+ *   GPU_CORE_TYPE, GPU_CORE_RANGE, GPU_CORE_INDEX  TypeError, RangeError, IndexError
+ *   GPU_CORE_RUNTIME                              RuntimeError
+ *   GPU_CORE_IO                                   SystemCallError with the errno of the
+ *                                                 failure (mrb_sys_fail), or RuntimeError
+ *                                                 without mruby-errno
+ *   GPU_CORE_CAMERA                               GPU::Camera::Error, or GPU::Error
+ *                                                 without mruby-gpu-camera
+ *   GPU_CORE_NO_MEMORY                            NoMemoryError: mruby's own, as
+ *                                                 mrb_malloc raises it, without the
+ *                                                 core's message
+ *
+ * This is the one place in the mruby form where a kind becomes a class
+ * (docs/spinel.md, section 4; GPU.raise_last is the other form's). So a
+ * gem's core records its failures with gpu_core_fail(), and its binding
+ * raises them with this function rather than with a table of its own:
+ *
+ *   gpu_core_buffer *buf = gpu_xx_make(...);   // a function of the gem's core
+ *   if (!buf) gpu_mrb_raise_last(mrb);
+ *
+ * Call it right after the core call that reported the failure, before
+ * anything else that may fail: the record holds one failure, and the next
+ * one replaces it. It copies the message before it allocates. */
+mrb_noreturn void gpu_mrb_raise_last(mrb_state *mrb);
+
+/* Run the GCs that the runtime's core starts for device memory on `mrb`.
+ *
+ * The core runs a full GC when the buffers have grown by
+ * GPU.memory[:gc_threshold], when the device has no memory left for a
+ * buffer, and at every creation with the stress switch on (README.md,
+ * "Memory and the GC"). It runs it on the state that last
+ * asked for a buffer. gpu_rt_buffer_create() says which state that is, and
+ * a buffer created through the core says nothing, so a gem's binding calls
+ * this function before a call of its core that may create a buffer, in the
+ * C function that implements the Ruby method. It stores a pointer and does
+ * nothing else.
+ *
+ * In a program with one mrb_state nothing changes without it: the runtime's
+ * init function names that state. With two, closing one makes the runtime
+ * forget it, and until a state is named again a buffer that does not fit
+ * raises GPU::OutOfMemoryError where a GC would have made room. */
+void gpu_mrb_collect_for(mrb_state *mrb);
 
 #ifdef __cplusplus
 }
