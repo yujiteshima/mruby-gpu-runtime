@@ -1092,8 +1092,11 @@ if Object.const_defined?(:GPURuntimeTest)
               busy.size == sums.size && (0...sums.size).all? { |i| busy[i] && near?(busy[i], sums[i]) },
               [busy, sums].inspect)
   if CLOCK == :gpu
+    # A batch whose timestamps the profiler did not believe has no GPU time
+    # (gpu_us: nil; README.md, "Two clocks"). That fails here, and must not
+    # stop the tests that follow.
     assert_true("with timestamps, a batch's GPU time fits in the host's wait for it",
-                prof.waits.all? { |w| w[:gpu_us] <= w[:time_us] + 0.01 }, prof.waits.inspect)
+                prof.waits.all? { |w| w[:gpu_us] && w[:gpu_us] <= w[:time_us] + 0.01 }, prof.waits.inspect)
   end
   table = prof.table
   assert_true("the table lists each operation, the waits and the transfers",
