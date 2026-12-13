@@ -303,15 +303,16 @@ static mrb_value shape_of(mrb_state *mrb, gpu_rt_buffer *buf) {
   return v;
 }
 
-/* Buffer.typed(dtype, shape, bytes = 0, ndim = shape.size) -> Buffer
+/* Buffer.typed(dtype, shape, bytes = 0, ndim = shape.size, usage = GPU_RT_BUFFER_STORAGE) -> Buffer
  * `shape` nil leaves ndim at 0, so the one extent comes from `bytes`. `ndim`
- * is what the description claims, for the check of too many dimensions. */
+ * is what the description claims, for the check of too many dimensions; -1
+ * is shape.size. */
 static mrb_value buf_s_typed(mrb_state *mrb, mrb_value self) {
-  mrb_int dtype, size = 0, ndim = -1;
+  mrb_int dtype, size = 0, ndim = -1, usage = GPU_RT_BUFFER_STORAGE;
   mrb_value shape;
-  mrb_get_args(mrb, "io|ii", &dtype, &shape, &size, &ndim);
+  mrb_get_args(mrb, "io|iii", &dtype, &shape, &size, &ndim, &usage);
   gpu_rt_buffer_desc desc = {
-    .size = (size_t)size, .usage = GPU_RT_BUFFER_STORAGE, .dtype = (gpu_rt_dtype)dtype,
+    .size = (size_t)size, .usage = (uint32_t)usage, .dtype = (gpu_rt_dtype)dtype,
   };
   if (!mrb_nil_p(shape)) {
     mrb_check_type(mrb, shape, MRB_TT_ARRAY);
@@ -798,7 +799,7 @@ void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   mrb_define_method(mrb, buf, "read", buf_read, MRB_ARGS_NONE());
   mrb_define_method(mrb, buf, "sync", buf_sync, MRB_ARGS_NONE());
   mrb_define_method(mrb, buf, "map_and_raise", buf_map_and_raise, MRB_ARGS_NONE());
-  mrb_define_class_method(mrb, buf, "typed", buf_s_typed, MRB_ARGS_ARG(2, 2));
+  mrb_define_class_method(mrb, buf, "typed", buf_s_typed, MRB_ARGS_ARG(2, 3));
   mrb_define_method(mrb, buf, "dtype", buf_dtype, MRB_ARGS_NONE());
   mrb_define_method(mrb, buf, "ndim", buf_ndim, MRB_ARGS_NONE());
   mrb_define_method(mrb, buf, "shape", buf_shape, MRB_ARGS_NONE());

@@ -60,6 +60,30 @@ module GPURuntimeTest
   GPU_CORE_OUT_OF_MEMORY = GPU::Native::GPU_CORE_OUT_OF_MEMORY
   GPU_CORE_NO_MEMORY = GPU::Native::GPU_CORE_NO_MEMORY
   GPU_CORE_KIND_COUNT = GPU::Native::GPU_CORE_KIND_COUNT
+  GPU_CORE_BUFFER_STORAGE = GPU::Native::GPU_CORE_BUFFER_STORAGE
+  GPU_CORE_BUFFER_UNIFORM = GPU::Native::GPU_CORE_BUFFER_UNIFORM
+  GPU_CORE_DTYPE_FLOAT32 = GPU::Native::GPU_CORE_DTYPE_FLOAT32
+  GPU_CORE_DTYPE_UINT8 = GPU::Native::GPU_CORE_DTYPE_UINT8
+
+  # Lowers the largest storage buffer to `bytes`, so that the core refuses
+  # what a device with that maxStorageBufferRange would
+  # (gpu_core_set_storage_buffer_limit). 0, a negative number, or one above
+  # the device's limit is the device's limit again.
+  def self.limit_storage_buffers(bytes)
+    GPU::Native.gpu_core_set_storage_buffer_limit(bytes)
+    nil
+  end
+
+  # Creates a buffer of `size` bytes, with one dimension, through the core;
+  # releases it; and returns its size. A failure is raised with
+  # GPU.raise_last, as the binding raises every failure of the core.
+  def self.core_buffer_size(size, usage, dtype)
+    handle = GPU::Native.gpu_core_buffer_create(size, usage, dtype, 0, 0, 0, 0, 0)
+    GPU.raise_last if handle == nil
+    bytes = GPU::Native.gpu_core_buffer_size(handle)
+    GPU::Native.gpu_core_buffer_release(handle)
+    bytes
+  end
 
   # Records a failure with gpu_core_fail, as the core records its own, and
   # raises it with GPU.raise_last, as the binding raises every failure of the

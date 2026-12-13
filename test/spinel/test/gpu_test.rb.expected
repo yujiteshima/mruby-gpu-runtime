@@ -41,12 +41,13 @@ true
 true
 true
 == the device
-device api_version backend max_workgroups device_index device_type features
+device api_version backend max_workgroups max_storage_buffer_size device_index device_type features
 storage_8bit timestamp_query subgroups memory_budget
 Vulkan
 true
 true
 3
+true
 true
 true
 true

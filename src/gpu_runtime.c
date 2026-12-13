@@ -39,6 +39,11 @@ static void start(mrb_state *mrb) {
   if (gpu_core_start() != 0) gpu_mrb_raise_last(mrb);
 }
 
+/* A number of bytes as an Integer, at most MRB_INT_MAX. */
+static mrb_value bytes_value(mrb_state *mrb, int64_t n) {
+  return mrb_int_value(mrb, (uint64_t)n > (uint64_t)MRB_INT_MAX ? MRB_INT_MAX : (mrb_int)n);
+}
+
 static mrb_value gpu_s_device_name(mrb_state *mrb, mrb_value self) {
   start(mrb);
   return mrb_str_new_cstr(mrb, gpu_core_device_name());
@@ -63,6 +68,10 @@ static mrb_value gpu_s_info(mrb_state *mrb, mrb_value self) {
    * array a single operation can cover: max_workgroups * 256 elements. */
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_cstr(mrb, "max_workgroups")),
                mrb_fixnum_value((mrb_int)gpu_core_max_workgroups()));
+  /* The largest storage buffer, in bytes: the largest array one buffer can
+   * hold on this device. Creating a larger one raises ArgumentError. */
+  mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "max_storage_buffer_size")),
+               bytes_value(mrb, gpu_core_max_storage_buffer_size()));
   /* Which of GPU.devices this is. */
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "device_index")),
                mrb_fixnum_value((mrb_int)gpu_core_device_index()));
@@ -180,10 +189,6 @@ static mrb_value gpu_s_set_sync_mode(mrb_state *mrb, mrb_value self) {
 }
 
 /* ---- Buffer memory (gpu_buffer.c, "Memory and the GC") ---- */
-
-static mrb_value bytes_value(mrb_state *mrb, int64_t n) {
-  return mrb_int_value(mrb, (uint64_t)n > (uint64_t)MRB_INT_MAX ? MRB_INT_MAX : (mrb_int)n);
-}
 
 static mrb_value stat_value(mrb_state *mrb, long stat) {
   return bytes_value(mrb, gpu_core_memory(stat));

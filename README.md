@@ -63,7 +63,7 @@ The device starts at the first GPU operation, and it is chosen then, by the firs
 ```ruby
 GPU.info
 # => {device: "V3D 7.1.10.2", api_version: "1.3.305", backend: "Vulkan", max_workgroups: 65535,
-#     device_index: 0, device_type: :integrated,
+#     max_storage_buffer_size: 1073741824, device_index: 0, device_type: :integrated,
 #     features: {storage_8bit: true, timestamp_query: true, subgroups: true, memory_budget: false}}
 ```
 
@@ -77,6 +77,28 @@ The values above are an example. `GPU.info[:features]` always has these four key
 | `:memory_budget` | The device has `VK_EXT_memory_budget`. | `GPU_RT_FEATURE_MEMORY_BUDGET` |
 
 `true` means that the device has the feature and that the runtime has turned it on, so it can be used. The runtime turns on 8-bit storage and the memory-budget extension whenever the device has them; the other two need nothing turned on. A gem asks with `gpu_rt_context_has_feature`, which gives the same answers.
+
+### The largest storage buffer
+
+`GPU.info[:max_storage_buffer_size]` is the largest storage buffer on the device, in bytes, and so the largest array that one buffer can hold there. A dispatch binds a storage buffer whole, and the device bounds what one binding covers (`maxStorageBufferRange`). Creating a larger storage buffer therefore raises `ArgumentError` at once, before any memory is asked for, so it is never a shader that reads past what the device binds:
+
+```
+gpu_rt_buffer_create: a storage buffer of 134217732 bytes, and the most on this device is 134217728 (maxStorageBufferRange)
+```
+
+- The check is in the core, so it holds for every gem and for both forms. A gem whose core creates its buffers reads the limit with `gpu_core_max_storage_buffer_size()`.
+- It counts the buffer's memory, which is whole 32-bit words. Where the limit is not a multiple of 4, as on MoltenVK, an array of bytes up to 3 bytes short of the limit does not fit either, and the message gives both sizes.
+- A buffer that is only a uniform buffer is not checked here. A dispatch checks it against `maxUniformBufferRange`.
+- Vulkan guarantees 134217728 bytes (128 MiB), so an array that fits in that fits on every device.
+
+| Device | Driver | `max_storage_buffer_size` |
+|---|---|---|
+| Raspberry Pi 5: V3D 7.1.10.2 | V3DV (Mesa 25.2.8) | 1073741824 (1 GiB) |
+| Apple M6 | MoltenVK 1.4.2 | 4294967295 (4 GiB less 1 byte) |
+| Apple M6, in the Android Emulator 37.3.10 with the host's GPU | KosmicKrisp (Mesa 26.3.0-devel) | 4294967295 |
+| CI's `ubuntu-24.04` and `ubuntu-24.04-arm` runners | lavapipe (Mesa 25.2.8) | 134217728 (128 MiB) |
+
+A test can lower the limit with `gpu_core_set_storage_buffer_limit()`, so that a device with a large one refuses what a device with a small one would. `test/capi` exposes it to the tests as `GPURuntimeTest.limit_storage_buffers`.
 
 ## Profiling
 

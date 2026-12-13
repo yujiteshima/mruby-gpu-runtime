@@ -907,6 +907,9 @@ long gpu_init(void) {
   if (g_ctx.max_bindings < g_ctx.max_uniform_buffers) g_ctx.max_uniform_buffers = g_ctx.max_bindings;
   g_ctx.max_push_constant_size = lim->maxPushConstantsSize & ~3u;   /* a range is whole words */
   g_ctx.max_uniform_buffer_size = lim->maxUniformBufferRange;
+  /* A storage buffer is bound whole, so this bounds a buffer's size, and
+   * gpu_buffer_create_bytes checks it (gpu_storage_buffer_max). */
+  g_ctx.max_storage_buffer_size = lim->maxStorageBufferRange;
 
   /* Queue Family (compute) */
   uint32_t qf_count = 0;
@@ -1139,6 +1142,7 @@ void gpu_shutdown(void) {
   g_ctx.gc_threshold_set = 0;
   g_ctx.pool_limit_set = 0;
   g_ctx.mem_limit = 0;
+  g_ctx.storage_buffer_limit = 0;
   if (!g_ctx.initialized) {
     /* GPU.devices or GPU.device= made the instance, and nothing started the
      * device. After a failed start the instance may still carry a device,
