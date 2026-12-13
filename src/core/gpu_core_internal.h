@@ -110,7 +110,7 @@ typedef struct {
   uint32_t max_push_constant_size;   /* bytes */
   uint32_t max_uniform_buffer_size;  /* bytes one uniform binding may cover */
   uint32_t max_storage_buffer_size;  /* bytes one storage binding may cover (maxStorageBufferRange) */
-  VkDeviceSize storage_buffer_limit; /* gpu_core_set_storage_buffer_limit, for tests; 0 = none */
+  VkDeviceSize storage_buffer_limit; /* gpu_core_test_limit_storage_buffers; 0 = none */
 
   /* ---- The descriptor pool's budget, per descriptor type ---- */
   uint32_t pool_storage, pool_uniform;    /* descriptors the pool was created with */
@@ -300,7 +300,7 @@ long gpu_sync_buffer(GpuBuffer *buf);
 GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage);
 
 /* The most bytes of memory a storage buffer may have: maxStorageBufferRange,
- * or the lower limit of gpu_core_set_storage_buffer_limit. */
+ * or the lower limit of gpu_core_test_limit_storage_buffers. */
 VkDeviceSize gpu_storage_buffer_max(void);
 
 /* Free the struct now, and put the buffer's memory in the pool, or give it

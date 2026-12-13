@@ -357,8 +357,8 @@ static VkResult buffer_allocate(GpuBuffer *buf, VkBufferUsageFlags vk_usage, con
  * every gem and of both forms are made. The check comes before anything is
  * collected or allocated for the buffer.
  *
- * A test lowers the limit with gpu_core_set_storage_buffer_limit, to see what
- * a device with a smaller one refuses. */
+ * A test lowers the limit with gpu_core_test_limit_storage_buffers, to see
+ * what a device with a smaller one refuses. */
 VkDeviceSize gpu_storage_buffer_max(void) {
   const VkDeviceSize device = g_ctx.max_storage_buffer_size;
   const VkDeviceSize lowered = g_ctx.storage_buffer_limit;
@@ -384,13 +384,14 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
   if (bytes == 0) bytes = sizeof(float); /* avoid zero-size allocation */
 
   /* See "The largest storage buffer" above. The memory is what the binding
-   * covers, so a size within 3 bytes of a limit that is not a multiple of 4
-   * (MoltenVK's) is refused too, and the message says why. */
+   * covers, so where the limit is not a multiple of 4 (MoltenVK's), the
+   * limit itself and sizes up to 2 bytes below it are refused too, and the
+   * message says why. */
   if (usage & GPU_CORE_BUFFER_STORAGE) {
     const VkDeviceSize most = gpu_storage_buffer_max();
     if (bytes > most) {
       const char *whose = most < g_ctx.max_storage_buffer_size
-                            ? "gpu_core_set_storage_buffer_limit" : "maxStorageBufferRange";
+                            ? "gpu_core_test_limit_storage_buffers" : "maxStorageBufferRange";
       if (size <= most) {
         gpu_core_fail(GPU_CORE_ARGUMENT,
           "gpu_rt_buffer_create: a storage buffer of %llu bytes takes %llu in whole 32-bit words, "

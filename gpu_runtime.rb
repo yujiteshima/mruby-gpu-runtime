@@ -113,7 +113,7 @@ module GPU
     ffi_func :gpu_core_max_push_constant_size, [], :int64
     ffi_func :gpu_core_max_uniform_buffer_size, [], :int64
     ffi_func :gpu_core_max_storage_buffer_size, [], :int64
-    ffi_func :gpu_core_set_storage_buffer_limit, [:int64], :void
+    ffi_func :gpu_core_test_limit_storage_buffers, [:int64], :void   # for tests only
 
     ffi_func :gpu_core_devices,       [], :int64
     ffi_func :gpu_core_devices_name,  [:int64], :str

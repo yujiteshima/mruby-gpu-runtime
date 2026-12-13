@@ -81,12 +81,12 @@ static mrb_value t_last_error_reason(mrb_state *mrb, mrb_value self) {
 /* GPURuntimeTest.limit_storage_buffers(bytes) -> nil
  * Lowers the largest storage buffer to `bytes`, so that the core refuses
  * what a device with that maxStorageBufferRange would
- * (gpu_core_set_storage_buffer_limit). 0, a negative number, or one above
+ * (gpu_core_test_limit_storage_buffers). 0, a negative number, or one above
  * the device's limit is the device's limit again. */
 static mrb_value t_limit_storage_buffers(mrb_state *mrb, mrb_value self) {
   mrb_int bytes;
   mrb_get_args(mrb, "i", &bytes);
-  gpu_core_set_storage_buffer_limit((int64_t)bytes);
+  gpu_core_test_limit_storage_buffers((int64_t)bytes);
   return mrb_nil_value();
 }
 

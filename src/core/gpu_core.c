@@ -86,7 +86,7 @@ int64_t gpu_core_max_storage_buffer_size(void) {
   return g_ctx.initialized ? (int64_t)gpu_storage_buffer_max() : 0;
 }
 
-void gpu_core_set_storage_buffer_limit(int64_t bytes) {
+void gpu_core_test_limit_storage_buffers(int64_t bytes) {
   g_ctx.storage_buffer_limit = bytes > 0 ? (VkDeviceSize)bytes : 0;
 }
 

@@ -80,14 +80,14 @@ The values above are an example. `GPU.info[:features]` always has these four key
 
 ### The largest storage buffer
 
-`GPU.info[:max_storage_buffer_size]` is the largest storage buffer on the device, in bytes, and so the largest array that one buffer can hold there. A dispatch binds a storage buffer whole, and the device bounds what one binding covers (`maxStorageBufferRange`). Creating a larger storage buffer therefore raises `ArgumentError` at once, before any memory is asked for, so it is never a shader that reads past what the device binds:
+`GPU.info[:max_storage_buffer_size]` is the device's `maxStorageBufferRange`: the most bytes that one binding of a storage buffer covers. A dispatch binds a storage buffer whole, so a buffer must fit in that many bytes in whole 32-bit words, and the largest array is the value rounded down to a multiple of 4 bytes: 4294967292 on MoltenVK, which reports 4294967295. Creating a larger storage buffer raises `ArgumentError` at once, before any memory is asked for, so it is never a shader that reads past what the device binds:
 
 ```
 gpu_rt_buffer_create: a storage buffer of 134217732 bytes, and the most on this device is 134217728 (maxStorageBufferRange)
 ```
 
 - The check is in the core, so it holds for every gem and for both forms. A gem whose core creates its buffers reads the limit with `gpu_core_max_storage_buffer_size()`.
-- It counts the buffer's memory, which is whole 32-bit words. Where the limit is not a multiple of 4, as on MoltenVK, an array of bytes up to 3 bytes short of the limit does not fit either, and the message gives both sizes.
+- It counts the buffer's memory, which is whole 32-bit words. Where the limit is not a multiple of 4, as on MoltenVK, an array of bytes the size of the limit, or up to 2 bytes smaller, does not fit either, and the message gives both sizes.
 - A buffer that is only a uniform buffer is not checked here. A dispatch checks it against `maxUniformBufferRange`.
 - Vulkan guarantees 134217728 bytes (128 MiB), so an array that fits in that fits on every device.
 
@@ -97,8 +97,6 @@ gpu_rt_buffer_create: a storage buffer of 134217732 bytes, and the most on this 
 | Apple M6 | MoltenVK 1.4.2 | 4294967295 (4 GiB less 1 byte) |
 | Apple M6, in the Android Emulator 37.3.10 with the host's GPU | KosmicKrisp (Mesa 26.3.0-devel) | 4294967295 |
 | CI's `ubuntu-24.04` and `ubuntu-24.04-arm` runners | lavapipe (Mesa 25.2.8) | 134217728 (128 MiB) |
-
-A test can lower the limit with `gpu_core_set_storage_buffer_limit()`, so that a device with a large one refuses what a device with a small one would. `test/capi` exposes it to the tests as `GPURuntimeTest.limit_storage_buffers`.
 
 ## Profiling
 
@@ -449,7 +447,7 @@ The two bindings give the same answers because the core decides everything but t
 
 For the binding of another gem, `gpu_runtime.rb` lists the rules. The one that matters most: an object whose buffer handle is passed to a core function is held in a local, in `self` or in an argument until the call returns. The core may start a GC inside the call, and the GC must not free a buffer that the call is using.
 
-[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, and the collect hook. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`), and once more with [the stress switch](#memory-and-the-gc). The programs that use only what both forms have, the `GPU` module and every kind of error, run under mruby too, and must print the same bytes.
+[`test/spinel/`](test/spinel/README.md) holds the programs that `spin test` runs, each with the output it must print: the `GPU` module, every kind of error, buffers, the collect hook, a handle used after its buffer was freed, and the largest storage buffer. CI runs them on lavapipe, x86-64 and arm64, with Spinel built at a pinned commit (`SPINEL_COMMIT`), and once more with [the stress switch](#memory-and-the-gc). The programs that use only what both forms have, the `GPU` module, every kind of error and the largest storage buffer, run under mruby too, and must print the same bytes.
 
 ## Build and test
 

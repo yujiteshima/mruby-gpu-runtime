@@ -742,45 +742,60 @@ if Object.const_defined?(:GPURuntimeTest)
   # maxStorageBufferRange bytes, so the core refuses a larger storage buffer
   # when it is created (src/core/gpu_buffer.c, "The largest storage buffer").
   # The tests lower the limit to 64 KiB, as a device with that limit has it.
+  #
+  # assert_created is assert_true for a condition that creates a buffer: a
+  # raise, such as a refusal that should not happen, fails that check, and
+  # the tests after it still run.
+  def assert_created(label, detail = "false")
+    begin
+      cond = yield
+    rescue => e
+      return ng(label, "#{e.class}: #{e.message}")
+    end
+    assert_true(label, cond, detail)
+  end
   storage, uniform = 1, 2
   device_limit = info[:max_storage_buffer_size]
   T.limit_storage_buffers(65536)
   assert_true("a test can lower the largest storage buffer, and GPU.info reports the lower limit",
               GPU.info[:max_storage_buffer_size] == 65536, GPU.info[:max_storage_buffer_size].inspect)
-  assert_true("a storage buffer at the limit is created", B.with_usage(65536, storage).bytesize == 65536)
+  assert_created("a storage buffer at the limit is created") { B.with_usage(65536, storage).bytesize == 65536 }
   before = GPU.memory
   assert_raise_message("one word more -> ArgumentError naming the size and the limit", ArgumentError,
                        "gpu_rt_buffer_create", "a storage buffer of 65540 bytes", "the most on this device is 65536",
-                       "gpu_core_set_storage_buffer_limit") { B.with_usage(65540, storage) }
+                       "gpu_core_test_limit_storage_buffers") { B.with_usage(65540, storage) }
   after = GPU.memory
   assert_true("a refused buffer asks the device for nothing, and takes nothing from the pool",
               [:buffers, :pool_hits, :pool_misses].all? { |k| after[k] == before[k] }, [before, after].inspect)
   assert_raise_message("a buffer for storage and uniform use is checked too", ArgumentError,
                        "65540 bytes") { B.with_usage(65540, storage | uniform) }
-  assert_true("a uniform buffer is not a storage buffer: a dispatch checks its own limit",
-              B.with_usage(65540, uniform).bytesize == 65540)
+  assert_created("a uniform buffer is not a storage buffer: a dispatch checks its own limit") do
+    B.with_usage(65540, uniform).bytesize == 65540
+  end
   assert_raise_message("a shape whose bytes pass the limit -> ArgumentError", ArgumentError,
                        "a storage buffer of 66048 bytes") { B.typed(f32, [128, 129]) }
-  assert_true("65533 uint8 take 65536 bytes of memory, in whole 32-bit words, and fit",
-              B.typed(u8, nil, 65533).bytesize == 65533)
+  assert_created("65533 uint8 take 65536 bytes of memory, in whole 32-bit words, and fit") do
+    B.typed(u8, nil, 65533).bytesize == 65533
+  end
   assert_raise_message("65537 uint8 do not", ArgumentError, "a storage buffer of 65537 bytes") { B.typed(u8, nil, 65537) }
   assert_raise_message("a buffer that a gem's core creates is refused the same way", ArgumentError,
                        "a storage buffer of 65540 bytes", "65536") { T.core_buffer(65540, storage) }
   # A limit that is not whole words, as MoltenVK's 4294967295 is: the
-  # binding covers the buffer's memory, so a size up to 3 bytes below the
-  # limit does not fit either.
+  # binding covers the buffer's memory, so the limit itself and sizes up to
+  # 2 bytes below it do not fit either.
   T.limit_storage_buffers(65535)
   assert_raise_message("at a limit of 65535 bytes, 65533 uint8 take 65536 -> ArgumentError that says so",
                        ArgumentError, "65533 bytes takes 65536 in whole 32-bit words",
                        "the most on this device is 65535") { B.typed(u8, nil, 65533) }
-  assert_true("and 65532 fit", B.typed(u8, nil, 65532).bytesize == 65532)
+  assert_created("and 65532 fit") { B.typed(u8, nil, 65532).bytesize == 65532 }
   T.limit_storage_buffers(device_limit + 1)
   assert_true("a limit above the device's leaves the device's",
               GPU.info[:max_storage_buffer_size] == device_limit, GPU.info[:max_storage_buffer_size].inspect)
   T.limit_storage_buffers(65536)
   T.limit_storage_buffers(0)
-  assert_true("0 is the device's limit again", GPU.info[:max_storage_buffer_size] == device_limit &&
-              B.with_usage(65540, storage).bytesize == 65540, GPU.info[:max_storage_buffer_size].inspect)
+  assert_created("0 is the device's limit again", GPU.info[:max_storage_buffer_size].inspect) do
+    GPU.info[:max_storage_buffer_size] == device_limit && B.with_usage(65540, storage).bytesize == 65540
+  end
   T.limit_storage_buffers(65536)
   T.limit_storage_buffers(-1)
   assert_true("and so is a negative number", GPU.info[:max_storage_buffer_size] == device_limit)

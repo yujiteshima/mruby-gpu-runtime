@@ -68,8 +68,11 @@ static mrb_value gpu_s_info(mrb_state *mrb, mrb_value self) {
    * array a single operation can cover: max_workgroups * 256 elements. */
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_cstr(mrb, "max_workgroups")),
                mrb_fixnum_value((mrb_int)gpu_core_max_workgroups()));
-  /* The largest storage buffer, in bytes: the largest array one buffer can
-   * hold on this device. Creating a larger one raises ArgumentError. */
+  /* The device's maxStorageBufferRange, in bytes, or the lower limit a test
+   * set. A storage buffer must fit in it in whole 32-bit words, so the
+   * largest array is this rounded down to a multiple of 4 bytes (4294967292
+   * on MoltenVK, which reports 4294967295). Creating a larger one raises
+   * ArgumentError. */
   mrb_hash_set(mrb, h, mrb_symbol_value(mrb_intern_lit(mrb, "max_storage_buffer_size")),
                bytes_value(mrb, gpu_core_max_storage_buffer_size()));
   /* Which of GPU.devices this is. */

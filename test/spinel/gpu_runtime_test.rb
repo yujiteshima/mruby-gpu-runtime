@@ -67,10 +67,10 @@ module GPURuntimeTest
 
   # Lowers the largest storage buffer to `bytes`, so that the core refuses
   # what a device with that maxStorageBufferRange would
-  # (gpu_core_set_storage_buffer_limit). 0, a negative number, or one above
+  # (gpu_core_test_limit_storage_buffers). 0, a negative number, or one above
   # the device's limit is the device's limit again.
   def self.limit_storage_buffers(bytes)
-    GPU::Native.gpu_core_set_storage_buffer_limit(bytes)
+    GPU::Native.gpu_core_test_limit_storage_buffers(bytes)
     nil
   end
 
