@@ -114,8 +114,11 @@
  *     goes to the pool as it does without the switch.
  *   - Until the core shuts down, every struct it frees is filled with a
  *     fixed pattern and kept (buffer_struct_free below): a handle used after
- *     its buffer was freed reads that pattern, never a newer buffer, and a
- *     map or a dispatch with it fails in the driver.
+ *     its buffer was freed reads that pattern, never a newer buffer. A map
+ *     with it, or a dispatch that binds it as a storage buffer, gives the
+ *     driver Vulkan handles that are none (MoltenVK crashes on them). Bound
+ *     as a uniform buffer, it is refused: the pattern's usage bits name
+ *     storage alone.
  *
  * This collection is not one of the core's: it counts in no statistic,
  * starts no round of the pool and runs no batch, and the two GCs above still
