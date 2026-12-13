@@ -456,10 +456,15 @@ assert_true("and the outer one has ended too", GPU.profiling? == false)
 assert_raise_with("writing the trace where no file can be -> an error naming the path", StandardError,
                   "/no/such/dir/trace.json") { empty.write_trace("/no/such/dir/trace.json") }
 if Object.const_defined?(:File)
-  path = "/tmp/mruby-gpu-runtime-test-trace.json"
-  assert_true("#write_trace writes #trace to a file, and returns the path",
-              empty.write_trace(path) == path && File.read(path) == empty.trace)
-  File.delete(path) rescue nil
+  # Next to this file, as the camera and image tests write theirs: Android
+  # has /tmp only from 15 on, and only for the shell user.
+  path = File.join(File.dirname(__FILE__), "write_trace_test.json")
+  begin
+    assert_true("#write_trace writes #trace to a file, and returns the path",
+                empty.write_trace(path) == path && File.read(path) == empty.trace)
+  ensure
+    File.delete(path) rescue nil
+  end
 end
 
 # ---- buffer memory: GPU.memory, GPU.gc_threshold=, GPU.memory_limit=, GPU.pool_limit= ----
