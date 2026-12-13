@@ -380,6 +380,18 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      # How Spinel is built: the Ruby that runs its build, and the commands,
+      # run with bash -e. The cache key holds a hash of both, so changing
+      # them builds Spinel again instead of restoring one built the old way.
+      SPINEL_RUBY: '3.4'
+      SPINEL_BUILD: |
+        git clone --quiet https://github.com/matz/spinel.git "$RUNNER_TEMP/spinel-src"
+        cd "$RUNNER_TEMP/spinel-src"
+        git checkout --quiet "$SPINEL_COMMIT"
+        make deps
+        make -j"$(nproc)"
+        make install PREFIX="$RUNNER_TEMP/spinel"
     steps:
       - uses: actions/checkout@v7
 
@@ -395,6 +407,14 @@ jobs:
           echo "XDG_CACHE_HOME=$RUNNER_TEMP/spin-cache" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/spinel/bin" >> "$GITHUB_PATH"
 
+      - name: Name the Spinel cache
+        id: spinel-key
+        if: env.SPIN_TEST_DIR != ''
+        shell: bash
+        run: |
+          build=$(printf 'ruby %s\n%s' "$SPINEL_RUBY" "$SPINEL_BUILD" | sha256sum | cut -c1-16)
+          echo "key=spinel-$SPINEL_COMMIT-$RUNNER_OS-$RUNNER_ARCH-$build" >> "$GITHUB_OUTPUT"
+
       # The toolchain as `make install` lays it out. The compiler needs more
       # than bin/ and lib/ of its build tree (builtins/, packages/), and the
       # installed tree has all of it.
@@ -404,24 +424,18 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/spinel
-          key: spinel-${{ env.SPINEL_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
+          key: ${{ steps.spinel-key.outputs.key }}
 
       # Building Spinel runs Ruby with Prism, which Ubuntu 24.04's Ruby 3.2
       # does not have.
       - uses: ruby/setup-ruby@v1
         if: env.SPIN_TEST_DIR != '' && steps.spinel.outputs.cache-hit != 'true'
         with:
-          ruby-version: '3.4'
+          ruby-version: ${{ env.SPINEL_RUBY }}
 
       - name: Build Spinel
         if: env.SPIN_TEST_DIR != '' && steps.spinel.outputs.cache-hit != 'true'
-        run: |
-          git clone --quiet https://github.com/matz/spinel.git "$RUNNER_TEMP/spinel-src"
-          cd "$RUNNER_TEMP/spinel-src"
-          git checkout --quiet "$SPINEL_COMMIT"
-          make deps
-          make -j"$(nproc)"
-          make install PREFIX="$RUNNER_TEMP/spinel"
+        run: bash -e -c "$SPINEL_BUILD"
 
       - name: Run spin test
         if: env.SPIN_TEST_DIR != ''

@@ -155,7 +155,7 @@ The binding for Spinel is tested with `spin test`, which compiles each `test/*.r
 The `spin test` job, on `ubuntu-24.04` and `ubuntu-24.04-arm`:
 
 1. installs the toolchain, the Vulkan loader's development files and lavapipe
-2. restores Spinel from the cache, keyed by `SPINEL_COMMIT`, the OS and the architecture. On a miss it clones `https://github.com/matz/spinel` at that commit, runs `make deps && make && make install` with Ruby 3.4 (building Spinel needs Prism, which Ubuntu's Ruby 3.2 lacks), and caches the installed tree. The installed tree, not the build tree's `bin/` and `lib/`: the compiler also reads `builtins/` and `packages/`
+2. restores Spinel from the cache, keyed by `SPINEL_COMMIT`, the OS, the architecture and a hash of how Spinel is built: the job's `SPINEL_RUBY` and `SPINEL_BUILD`. On a miss it runs `SPINEL_BUILD` with Ruby `SPINEL_RUBY` (3.4; building Spinel needs Prism, which Ubuntu's Ruby 3.2 lacks): it clones `https://github.com/matz/spinel` at that commit, runs `make deps && make && make install`, and the installed tree is cached. The installed tree, not the build tree's `bin/` and `lib/`: the compiler also reads `builtins/` and `packages/`. A change to either variable changes the key, so the next run builds Spinel again instead of restoring one built the old way
 3. runs `spin test` in `SPIN_TEST_DIR`, with `XDG_CACHE_HOME` in the runner's temporary directory, and fails if a program fails, or skips itself while `FAIL_ON_SKIP` is `'true'`
 4. with `GC_STRESS`, runs `spin test` once more with `GPU_CORE_GC_STRESS=1`. It builds nothing again, runs every program, and fails if a program fails, or skips itself for a reason that does not name `GPU_CORE_GC_STRESS` while `FAIL_ON_SKIP` is `'true'`
 
