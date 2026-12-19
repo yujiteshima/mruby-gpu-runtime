@@ -1242,6 +1242,66 @@ if Object.const_defined?(:GPURuntimeTest)
                 cpu.trace.include?("CPU-side time"))
   check_trace("the trace with CPU-side time is Chrome trace JSON too", cpu)
 
+  # Out-of-range timestamps (such as KosmicKrisp writing 0 from the fifth
+  # timestamp on) and invalid periods fall back to CPU-side time without
+  # converting an out-of-range double to uint64_t.
+  if CLOCK == :gpu
+    GPU.sync
+    d4 = B.floats(4).write([0, 0, 0, 0])
+    profile_with_ts = lambda do |ts, period, bits = 64|
+      T.profile_timestamps(ts, period, bits)
+      begin
+        GPU.profile { 4.times { T.inc(d4) }; d4.read }
+      ensure
+        T.profile_timestamps(nil)
+      end
+    end
+    cpu_fallback = lambda do |p|
+      wt = p.waits[0]
+      p.waits.size == 1 && wt[:dispatches] == 4 && wt[:gpu_us].nil? &&
+        p.dispatches.size == 4 && p.dispatches.all? { |x| x[:clock] == :cpu } &&
+        near?(p.dispatches.inject(0.0) { |s, x| s + x[:time_us] }, wt[:time_us]) &&
+        p.table.include?("no usable timestamps")
+    end
+
+    zero_last = profile_with_ts.call([1000, 1000, 1000, 1000, 0], 41.666668, 64)
+    assert_true("a zero last timestamp (KosmicKrisp) falls back to CPU-side time",
+                cpu_fallback.call(zero_last), [zero_last.waits, zero_last.dispatches].inspect)
+    check_trace("the trace of a batch with a zero last timestamp is Chrome trace JSON", zero_last)
+
+    exact_boundary = profile_with_ts.call([1000, 1000, 1000, 1000, 0], 1.0, 64)
+    assert_true("a wrapped difference that rounds up to 2^64 falls back to CPU-side time",
+                cpu_fallback.call(exact_boundary), [exact_boundary.waits, exact_boundary.dispatches].inspect)
+
+    small_period = profile_with_ts.call([1000, 1000, 1000, 1000, 0], 0.01, 64)
+    assert_true("a wrapped difference that fits in uint64_t but exceeds the wait falls back",
+                cpu_fallback.call(small_period), [small_period.waits, small_period.dispatches].inspect)
+
+    zero_middle = profile_with_ts.call([1000, 0, 1000, 1000, 1050], 41.666668, 64)
+    assert_true("a zero middle timestamp falls back to CPU-side time",
+                cpu_fallback.call(zero_middle), [zero_middle.waits, zero_middle.dispatches].inspect)
+
+    [-1.0, 0.0, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0].each do |bad_period|
+      bad_p = profile_with_ts.call([1000, 1000, 1000, 1000, 1100], bad_period, 64)
+      assert_true("a timestamp period of #{bad_period} falls back to CPU-side time",
+                  cpu_fallback.call(bad_p), [bad_p.waits, bad_p.dispatches].inspect)
+    end
+
+    valid_p = profile_with_ts.call([1000, 1250, 1500, 1750, 2000], 2.0, 64)
+    assert_true("normal timestamps still use GPU time",
+                valid_p.waits.size == 1 && valid_p.waits[0][:gpu_us] && near?(valid_p.waits[0][:gpu_us], 2.0) &&
+                  valid_p.dispatches.all? { |x| x[:clock] == :gpu && near?(x[:time_us], 0.5) },
+                [valid_p.waits, valid_p.dispatches].inspect)
+
+    if 0xffffffff.is_a?(Integer) && 0xffffffff > 0
+      wrap32 = profile_with_ts.call([0xffffff00, 0xffffff80, 0x00000000, 0x00000080, 0x00000100], 1.0, 32)
+      assert_true("a single wrap-around of a 32-bit counter still uses GPU time",
+                  wrap32.waits.size == 1 && wrap32.waits[0][:gpu_us] && near?(wrap32.waits[0][:gpu_us], 0.512) &&
+                    wrap32.dispatches.all? { |x| x[:clock] == :gpu && near?(x[:time_us], 0.128) },
+                  [wrap32.waits, wrap32.dispatches].inspect)
+    end
+  end
+
   # One profile over many batches.
   many = GPU.profile do
     acc = B.floats(4).write([0, 0, 0, 0])

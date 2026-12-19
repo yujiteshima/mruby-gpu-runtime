@@ -11,8 +11,8 @@
  *     storage_limit_test.rb): test/spinel/gpu_runtime_test.rb defines the
  *     same functions and constants in Ruby for the binding for Spinel, so
  *     one program prints the same in mruby and in Spinel.
- *   - The tests of the stress switch and of the largest storage buffer in
- *     test/runtime_test.rb.
+ *   - The tests of the stress switch, of the largest storage buffer, and of
+ *     the profiler's timestamps in test/runtime_test.rb.
  *
  * How a gem with a core uses the core and the two functions of
  * gpu_runtime.h, "A gem with a core", is binding_test.c.
@@ -24,6 +24,12 @@
 #include <mruby/class.h>
 #include <mruby/string.h>
 #include <errno.h>
+#include <stdlib.h>
+
+/* Defined in src/gpu_profile.c for test/capi only; not in gpu_core.h or
+ * gpu_runtime.h. */
+int gpu_profile_test_set_timestamps(const uint64_t *ts, uint32_t count,
+                                    float period, uint32_t valid_bits);
 
 /* GPURuntimeTest.fail_then_raise(kind, format, a = "", b = "", c = "")
  * Records a failure with gpu_core_fail, as the core records its own, and
@@ -87,6 +93,41 @@ static mrb_value t_limit_storage_buffers(mrb_state *mrb, mrb_value self) {
   mrb_int bytes;
   mrb_get_args(mrb, "i", &bytes);
   gpu_core_test_limit_storage_buffers((int64_t)bytes);
+  return mrb_nil_value();
+}
+
+/* GPURuntimeTest.profile_timestamps(timestamps, period = 1.0, valid_bits = 64) -> nil
+ * Supplies the timestamp query results, period (ns per tick) and valid-bit
+ * count that GPU.profile reads for each batch, or clears the override when
+ * `timestamps` is nil (gpu_profile_test_set_timestamps). */
+static mrb_value t_profile_timestamps(mrb_state *mrb, mrb_value self) {
+  mrb_value ary;
+  mrb_float period = 1.0;
+  mrb_int valid_bits = 64;
+  mrb_get_args(mrb, "o|fi", &ary, &period, &valid_bits);
+  if (mrb_nil_p(ary)) {
+    gpu_profile_test_set_timestamps(NULL, 0, 0.0f, 0);
+    return mrb_nil_value();
+  }
+  mrb_check_type(mrb, ary, MRB_TT_ARRAY);
+  mrb_int len = RARRAY_LEN(ary);
+  if (len <= 0) mrb_raise(mrb, E_ARGUMENT_ERROR, "profile_timestamps: need at least one timestamp");
+  if (valid_bits < 0 || valid_bits > 64) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "profile_timestamps: valid_bits must be 0..64");
+  }
+  for (mrb_int i = 0; i < len; i++) {
+    if (!mrb_integer_p(mrb_ary_ref(mrb, ary, i))) {
+      mrb_raise(mrb, E_TYPE_ERROR, "profile_timestamps: timestamps must be Integers");
+    }
+  }
+  uint64_t *ts = (uint64_t *)malloc((size_t)len * sizeof(uint64_t));
+  if (!ts) mrb_raise(mrb, E_RUNTIME_ERROR, "profile_timestamps: out of memory");
+  for (mrb_int i = 0; i < len; i++) {
+    ts[i] = (uint64_t)mrb_integer(mrb_ary_ref(mrb, ary, i));
+  }
+  int ok = gpu_profile_test_set_timestamps(ts, (uint32_t)len, (float)period, (uint32_t)valid_bits);
+  free(ts);
+  if (!ok) mrb_raise(mrb, E_ARGUMENT_ERROR, "profile_timestamps: too many timestamps");
   return mrb_nil_value();
 }
 
@@ -162,6 +203,7 @@ void core_test_init(mrb_state *mrb, struct RClass *t) {
   mrb_define_module_function(mrb, t, "gc_stress?", t_gc_stress, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "dangling", t_dangling, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "limit_storage_buffers", t_limit_storage_buffers, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, t, "profile_timestamps", t_profile_timestamps, MRB_ARGS_ARG(1, 2));
   mrb_define_module_function(mrb, t, "core_buffer_size", t_core_buffer_size, MRB_ARGS_REQ(3));
   /* The kinds, usages and dtypes that the programs both forms run name, as
    * GPU::Native names them in Spinel. */

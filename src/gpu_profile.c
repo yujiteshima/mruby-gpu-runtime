@@ -135,6 +135,33 @@ static struct {
   uint64_t ts[GPU_PROFILE_QUERIES];
 } P;
 
+/* For test/capi only (gpu_profile_test_set_timestamps): supply the query
+ * results, period and valid-bit count that gpu_profile_batch_done reads,
+ * without touching the device or query pool. */
+static struct {
+  int active;
+  uint32_t count;
+  uint32_t valid_bits;
+  float period;
+  uint64_t ts[GPU_PROFILE_QUERIES];
+} P_test;
+
+int gpu_profile_test_set_timestamps(const uint64_t *ts, uint32_t count,
+                                    float period, uint32_t valid_bits) {
+  if (!ts || count == 0) {
+    P_test.active = 0;
+    P_test.count = 0;
+    return 1;
+  }
+  if (count > GPU_PROFILE_QUERIES) return 0;
+  memcpy(P_test.ts, ts, count * sizeof(uint64_t));
+  P_test.count = count;
+  P_test.period = period;
+  P_test.valid_bits = valid_bits;
+  P_test.active = 1;
+  return 1;
+}
+
 /* Room for one more element. The hooks run in the middle of recording and
  * must not raise, so a failure here only loses the event. */
 static int grow(void **p, uint32_t *cap, size_t elem) {
@@ -217,8 +244,17 @@ static void gpu_profile_dispatch(VkCommandBuffer cmd, uint32_t index, const char
   d->record_end = gpu_profile_now();
 }
 
-static uint64_t ticks_ns(uint64_t ticks) {
-  return (uint64_t)((double)ticks * (double)g_ctx.timestamp_period + 0.5);
+/* Convert timestamp ticks to nanoseconds using `period` (ns per tick).
+ * Returns 0 when the period is not positive or the result is outside
+ * uint64_t's range (a wrapped or bogus timestamp, NaN, or Inf). */
+static int ticks_ns(uint64_t ticks, float period, uint64_t *out) {
+  /* 2^64 is exact in IEEE-754 double, whereas (double)UINT64_MAX rounds up
+   * to 2^64 and would let 2^64 reach the cast, which is undefined in C. */
+  const double two64 = 18446744073709551616.0;
+  const double ns = (double)ticks * (double)period + 0.5;
+  if (!(period > 0.0f) || !(ns >= 0.0) || ns >= two64) return 0;
+  *out = (uint64_t)ns;
+  return 1;
 }
 
 static void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, int ok) {
@@ -246,18 +282,30 @@ static void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t 
   for (uint32_t i = first; i < last; i++) {
     if (P.d[i].query + 1 > nq) nq = P.d[i].query + 1;
   }
+  float period = g_ctx.timestamp_period;
+  uint32_t bits = g_ctx.timestamp_valid_bits;
   int have = 0;
   uint64_t span = 0;
   if (ok && queries && nq > 1) {
-    VkResult r = vkGetQueryPoolResults(g_ctx.device, P.pool, 0, nq, nq * sizeof(uint64_t), P.ts,
-                                       sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-    have = r == VK_SUCCESS;
+    if (P_test.active) {
+      have = nq <= P_test.count;
+      if (have) memcpy(P.ts, P_test.ts, nq * sizeof(uint64_t));
+      period = P_test.period;
+      bits = P_test.valid_bits;
+    } else {
+      VkResult r = vkGetQueryPoolResults(g_ctx.device, P.pool, 0, nq, nq * sizeof(uint64_t), P.ts,
+                                         sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+      have = r == VK_SUCCESS;
+    }
   }
-  const uint32_t bits = g_ctx.timestamp_valid_bits;
   const uint64_t mask = bits >= 64 ? UINT64_MAX : (((uint64_t)1 << bits) - 1);
+  const uint64_t max_span = window < (UINT64_MAX - 1000000) / 2
+                              ? 2 * window + 1000000
+                              : UINT64_MAX;
   if (have) {
-    span = ticks_ns((P.ts[nq - 1] - P.ts[0]) & mask);
-    if (span > 2 * window + 1000000) have = 0;   /* see "Two clocks" */
+    if (!ticks_ns((P.ts[nq - 1] - P.ts[0]) & mask, period, &span) || span > max_span) {
+      have = 0;   /* see "Two clocks" */
+    }
   }
 
   if (have) {
@@ -267,8 +315,13 @@ static void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t 
     uint64_t prev = 0;
     for (uint32_t i = first; i < last; i++) {
       ProfDispatch *d = &P.d[i];
-      uint64_t s = d->query ? ticks_ns((P.ts[d->query - 1] - P.ts[0]) & mask) : prev;
-      uint64_t e = d->query ? ticks_ns((P.ts[d->query] - P.ts[0]) & mask) : prev;
+      uint64_t s = prev, e = prev;
+      if (d->query &&
+          (!ticks_ns((P.ts[d->query - 1] - P.ts[0]) & mask, period, &s) || s > max_span ||
+           !ticks_ns((P.ts[d->query] - P.ts[0]) & mask, period, &e) || e > max_span)) {
+        have = 0;
+        break;
+      }
       if (s < prev) s = prev;   /* in order, and never over the one before */
       if (e < s) e = s;
       d->start = base + s;
@@ -277,10 +330,13 @@ static void gpu_profile_batch_done(GpuFlushReason why, uint64_t start, uint64_t 
       d->batch = bi;
       prev = e;
     }
-    b->gpu = 1;
-    b->gpu_ns = span > prev ? span : prev;
-    P.gpu_end = base + b->gpu_ns;
-  } else {
+    if (have) {
+      b->gpu = 1;
+      b->gpu_ns = span > prev ? span : prev;
+      P.gpu_end = base + b->gpu_ns;
+    }
+  }
+  if (!have) {
     /* CPU-side: the batch's wait, in equal shares. */
     const uint32_t k = last - first;
     for (uint32_t j = 0; j < k; j++) {
@@ -309,6 +365,8 @@ static void gpu_profile_shutdown(void) {
   if (P.pool != VK_NULL_HANDLE) vkDestroyQueryPool(g_ctx.device, P.pool, NULL);
   P.pool = VK_NULL_HANDLE;
   log_clear();
+  P_test.active = 0;
+  P_test.count = 0;
   P.depth = 0;
   gpu_profiling = 0;
 }
