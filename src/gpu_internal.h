@@ -40,4 +40,10 @@ struct gpu_rt_context { GpuCtx *ctx; };
  * profiler's hooks with the core (gpu_core_set_profiler). */
 void gpu_profile_define(mrb_state *mrb, struct RClass *gpu);
 
+/* For test/capi only: supply the timestamps, period (ns per tick) and
+ * valid-bit count that the profiler reads for each batch, or clear them when
+ * `ts` is NULL or `count` is 0. Returns 0 if `count` exceeds the pool size. */
+int  gpu_profile_test_set_timestamps(const uint64_t *ts, uint32_t count,
+                                     float period, uint32_t valid_bits);
+
 #endif
