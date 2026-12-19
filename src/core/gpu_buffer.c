@@ -370,6 +370,8 @@ VkDeviceSize gpu_storage_buffer_max(void) {
  * Fails rather than returning a half-built buffer. Whatever exists is
  * released before anything that can fail or free buffers: the GC, the batch
  * it may run, and the report of a failure. */
+static uint64_t g_next_buf_id = 1;
+
 GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
   /* Rounding up below must not wrap: a size within 3 bytes of 2^64 would
    * get 4 bytes of memory and keep its size. */
@@ -450,6 +452,7 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
     buf->shape[0] = (uint32_t)buf->count;
     for (int i = 1; i < GPU_CORE_MAX_DIMS; i++) buf->shape[i] = 0;
     buf->tag = 0;
+    buf->id = g_next_buf_id++;
 
     /* A buffer of this size that waits in the pool, or else a new one. */
     gpu_pool_item item;

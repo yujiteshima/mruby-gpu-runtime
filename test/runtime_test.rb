@@ -429,8 +429,57 @@ assert_true("GPU.profile returns a GPU::Profile", empty.is_a?(GPU::Profile), emp
 assert_true("GPU.profiling? is true inside the block and false after it",
             inside == true && GPU.profiling? == false, inside.inspect)
 assert_true("an empty block records nothing",
-            empty.dispatches == [] && empty.waits == [] && empty.transfers == [],
-            [empty.dispatches, empty.waits, empty.transfers].inspect)
+            empty.dispatches == [] && empty.waits == [] && empty.transfers == [] &&
+              empty.fusion_suggestions == [],
+            [empty.dispatches, empty.waits, empty.transfers, empty.fusion_suggestions].inspect)
+assert_true("empty#to_s equals empty#table", empty.to_s == empty.table)
+assert_true("GPU.measured_bandwidth is nil before GPU.measure_bandwidth runs",
+            GPU.measured_bandwidth.nil?)
+empty_counters = GPU.counters
+assert_true("GPU.counters reports VK_KHR_performance_query honestly",
+            empty_counters.is_a?(Hash) &&
+              empty_counters[:extension] == "VK_KHR_performance_query" &&
+              (empty_counters[:supported] == true || empty_counters[:supported] == false) &&
+              empty_counters[:sampling] == false &&
+              empty_counters[:counters].is_a?(Array) &&
+              empty_counters[:count] == empty_counters[:counters].size &&
+              empty.counters[:supported] == empty_counters[:supported],
+            empty_counters.inspect)
+assert_true("#table reports hardware counter status",
+            empty.table.include?("VK_KHR_performance_query") &&
+              empty.table.include?(empty_counters[:supported] ? "available" : "not supported"),
+            empty.table)
+assert_raise_with("GPU.benchmark without a block -> ArgumentError", ArgumentError, "block") { GPU.benchmark }
+assert_raise_with("GPU.benchmark with n: 0 -> ArgumentError", ArgumentError, "at least 1") do
+  GPU.benchmark(n: 0) {}
+end
+assert_raise_with("GPU.benchmark with negative warmup -> ArgumentError", ArgumentError, "negative") do
+  GPU.benchmark(warmup: -1) {}
+end
+assert_raise_with("GPU.benchmark with non-Integer n -> TypeError", TypeError, "String") do
+  GPU.benchmark(n: "5") {}
+end
+assert_raise_with("GPU.benchmark inside GPU.profile -> ArgumentError", ArgumentError, "inside") do
+  GPU.profile { GPU.benchmark(n: 1) {} }
+end
+assert_raise_with("GPU.measure_bandwidth with bytes: 0 -> ArgumentError", ArgumentError, "positive") do
+  GPU.measure_bandwidth(bytes: 0)
+end
+assert_raise_with("GPU.measure_bandwidth with iterations: 0 -> ArgumentError", ArgumentError, "at least 1") do
+  GPU.measure_bandwidth(iterations: 0)
+end
+assert_raise_with("GPU.measure_bandwidth inside GPU.profile -> ArgumentError", ArgumentError, "inside") do
+  GPU.profile { GPU.measure_bandwidth(bytes: 1024, iterations: 1) }
+end
+empty_bench = GPU.benchmark(n: 3, warmup: 1) { 1 + 1 }
+assert_true("GPU.benchmark on a block with no GPU work returns CPU stats and nil GPU stats",
+            empty_bench.is_a?(Hash) && empty_bench[:n] == 3 && empty_bench[:warmup] == 1 &&
+              empty_bench[:clock] == :cpu && empty_bench[:gpu].nil? &&
+              empty_bench[:cpu][:samples] == 3 && empty_bench[:cpu][:times_us].size == 3 &&
+              empty_bench[:cpu][:min_us] <= empty_bench[:cpu][:median_us] &&
+              empty_bench[:cpu][:median_us] <= empty_bench[:cpu][:max_us] &&
+              empty_bench.to_s.include?("CPU:") && empty_bench.to_s.include?("GPU: unavailable"),
+            empty_bench.inspect)
 CLOCK = feats[:timestamp_query] ? :gpu : :cpu
 assert_true("the profile has GPU time where the device has timestamp queries, and CPU-side time elsewhere",
             empty.clock == CLOCK, empty.clock.inspect)
@@ -1353,6 +1402,146 @@ if Object.const_defined?(:GPURuntimeTest)
     GPU.profile { B.typed(f32, [1 << 20, 1 << 28], 0, -1, uniform) }   # see "a buffer the device cannot provide"
   end
   assert_true("and the profile has ended", !GPU.profiling?)
+
+  # -- profiler features (#10): source lines, fusion, benchmark, bandwidth, counters --
+  GPU.sync
+  fsrc = B.floats(64).write((0...64).to_a)
+  f_prof = GPU.profile do
+    f1 = T.axpy(fsrc, fsrc, 2.0)                  # line A
+    f2 = T.axpy(f1, fsrc, 0.5, "half-plus")       # line B
+    T.inc(f2)                                     # line C
+    T.inc(f2)                                     # line D
+    f2.read
+  end
+  f_disps = f_prof.dispatches
+  assert_true("each dispatch records its Ruby file:line source",
+              f_disps.size == 4 && f_disps.all? { |x|
+                s = x[:source]
+                s.is_a?(String) && s.include?("runtime_test.rb:") && s.split(":")[-1].to_i > 0
+              }, f_disps.map { |x| x[:source] }.inspect)
+  assert_true("consecutive dispatches on different lines record distinct line numbers",
+              f_disps.map { |x| x[:source] }.uniq.size == 4,
+              f_disps.map { |x| x[:source] }.inspect)
+  assert_true("each dispatch records distinct bound buffer bytes",
+              f_disps.map { |x| x[:bytes] } == [512, 768, 256, 256],
+              f_disps.map { |x| x[:bytes] }.inspect)
+  assert_true("fusion_suggestions detects the 4-dispatch element-wise chain on same-sized arrays",
+              f_prof.fusion_suggestions.size == 1 &&
+                f_prof.fusion_suggestions[0][:start] == 0 &&
+                f_prof.fusion_suggestions[0][:count] == 4 &&
+                f_prof.fusion_suggestions[0][:labels] == ["axpy", "half-plus", "inc", "inc"] &&
+                f_prof.fusion_suggestions[0][:batch] == 0 &&
+                f_prof.fusion_suggestions[0][:elements] == 64 &&
+                f_prof.fusion_suggestions[0][:bytes] == 256 &&
+                f_prof.fusion_suggestions[0][:source] == f_disps[0][:source],
+              f_prof.fusion_suggestions.inspect)
+  assert_true("table shows source, bytes, fusion suggestion and counter status",
+              f_prof.table.include?("runtime_test.rb:") &&
+                f_prof.table.include?("fusion suggestions (GPU.fuse)") &&
+                f_prof.table.include?("64 elements") &&
+                f_prof.table.include?("VK_KHR_performance_query") &&
+                f_prof.to_s == f_prof.table,
+              f_prof.table)
+  f_doc = MiniJSON.parse(f_prof.trace)
+  f_gpu_slices = f_doc["traceEvents"].select { |ev| ev["cat"] == "dispatch" }
+  f_other = f_doc["otherData"]
+  assert_true("trace dispatch args include source, bytes, bandwidth fields and fusion_group",
+              f_gpu_slices.size == 4 &&
+                f_gpu_slices.each_with_index.all? { |ev, i|
+                  a_ = ev["args"]
+                  a_["source"] == f_disps[i][:source] &&
+                    a_["bytes"] == f_disps[i][:bytes] &&
+                    a_.key?("bandwidth_gb_s") &&
+                    a_.key?("bandwidth_ratio") &&
+                    a_["fusion_group"] == 0
+                },
+              f_gpu_slices.inspect)
+  assert_true("trace otherData includes fusion_suggestions, bandwidth and performance_counters",
+              f_other.is_a?(Hash) &&
+                f_other["fusion_suggestions"].is_a?(Array) &&
+                f_other["fusion_suggestions"].size == 1 &&
+                f_other["fusion_suggestions"][0]["count"] == 4 &&
+                f_other.key?("measured_bandwidth_gb_s") &&
+                f_other["measured_bandwidth_gb_s"].nil? &&
+                f_other["performance_counters"].is_a?(Hash) &&
+                f_other["performance_counters"]["extension"] == "VK_KHR_performance_query" &&
+                f_other["performance_counters"]["sampling"] == false,
+              f_other.inspect)
+
+  # Non-fusible cases: different sizes, disjoint buffers, different batches, non-element-wise labels.
+  f_other_sz = B.floats(32).write((0...32).to_a)
+  f_disjoint = B.floats(64).write((0...64).to_a)
+  no_fuse = GPU.profile do
+    T.inc(fsrc)
+    T.inc(f_disjoint)
+    T.inc(f_other_sz)
+    fsrc.read
+    T.inc(fsrc)
+    s1 = T.axpy(fsrc, fsrc, 1.0, "sum")
+    u1 = T.axpy(s1, fsrc, 1.0, "fuse")
+    T.axpy(u1, fsrc, 1.0, "fuse")
+    u1.read
+  end
+  assert_true("fusion_suggestions skips mismatched sizes, disjoint buffers, batch splits and non-element-wise ops",
+              no_fuse.fusion_suggestions.empty?, no_fuse.fusion_suggestions.inspect)
+
+  # Bandwidth measurement and ratio reporting.
+  bw = GPU.measure_bandwidth(bytes: 1 << 20, iterations: 3)
+  assert_true("GPU.measure_bandwidth returns measured copy bandwidth and caches it",
+              bw.is_a?(Hash) && bw[:bytes] == (1 << 20) && bw[:transferred_bytes] == (2 << 20) &&
+                bw[:iterations] == 3 && bw[:time_us].is_a?(Float) && bw[:time_us] >= 0 &&
+                (bw[:clock] == :gpu || bw[:clock] == :cpu) &&
+                (bw[:time_us] == 0.0 ? bw[:bandwidth_gb_s].nil? : bw[:bandwidth_gb_s] > 0.0) &&
+                GPU.measured_bandwidth == bw[:bandwidth_gb_s],
+              bw.inspect)
+  bw_cpu = GPU.measure_bandwidth(bytes: 1 << 20, iterations: 2, timestamps: false)
+  assert_true("GPU.measure_bandwidth(timestamps: false) uses CPU wall time",
+              bw_cpu[:clock] == :cpu && bw_cpu[:time_us] >= 0 &&
+                GPU.measured_bandwidth == bw_cpu[:bandwidth_gb_s],
+              bw_cpu.inspect)
+  bw_prof = GPU.profile(bandwidth: true) { T.inc(fsrc).read }
+  bw_d = bw_prof.dispatches[0]
+  assert_true("profile snapshots measured bandwidth and computes ratio against it",
+              bw_prof.measured_bandwidth == GPU.measured_bandwidth &&
+                (GPU.measured_bandwidth.nil? || bw_d[:time_us] == 0.0 ||
+                  (bw_d[:bandwidth_gb_s] > 0.0 && bw_d[:bandwidth_ratio] > 0.0)) &&
+                bw_prof.table.include?("GB/s (measured copy"),
+              [bw_prof.measured_bandwidth, bw_d].inspect)
+  bw_other = MiniJSON.parse(bw_prof.trace)["otherData"]
+  assert_true("trace records measured_bandwidth_gb_s once measured",
+              GPU.measured_bandwidth.nil? ||
+                (bw_other["measured_bandwidth_gb_s"].is_a?(Float) &&
+                  bw_other["measured_bandwidth_gb_s"] > 0.0 &&
+                  (bw_other["measured_bandwidth_clock"] == "gpu" || bw_other["measured_bandwidth_clock"] == "cpu")),
+              bw_other.inspect)
+
+  # GPU.benchmark with real GPU dispatches.
+  b_in = B.floats(1024).write(Array.new(1024, 1.0))
+  bench = GPU.benchmark(n: 5, warmup: 2) { T.inc(T.axpy(b_in, b_in, 2.0)).read }
+  assert_true("GPU.benchmark measures CPU mean/spread and GPU time when timestamps are available",
+              bench.is_a?(Hash) && bench[:n] == 5 && bench[:warmup] == 2 &&
+                bench[:cpu][:samples] == 5 && bench[:cpu][:times_us].size == 5 &&
+                bench[:cpu][:mean_us] >= 0.0 && bench[:cpu][:stddev_us] >= 0.0 &&
+                bench[:cpu][:min_us] <= bench[:cpu][:median_us] &&
+                bench[:cpu][:median_us] <= bench[:cpu][:max_us] &&
+                (CLOCK == :gpu ? (bench[:clock] == :gpu && bench[:gpu].is_a?(Hash) &&
+                                  bench[:gpu][:samples] == 5 &&
+                                  bench[:gpu][:min_us] <= bench[:gpu][:median_us] &&
+                                  bench[:gpu][:median_us] <= bench[:gpu][:max_us])
+                               : (bench[:clock] == :cpu && bench[:gpu].nil?)) &&
+                bench.to_s.include?("GPU.benchmark on") && bench.to_s.include?("CPU:"),
+              bench.inspect)
+  puts bench.to_s
+  bench_cpu = GPU.benchmark(n: 3, warmup: 0, timestamps: false) { T.inc(b_in).read }
+  assert_true("GPU.benchmark(timestamps: false) reports nil GPU time and :cpu clock",
+              bench_cpu[:clock] == :cpu && bench_cpu[:gpu].nil? && bench_cpu[:cpu][:samples] == 3,
+              bench_cpu.inspect)
+  assert_raise_with("exception inside GPU.benchmark propagates and clears profiling?", RuntimeError, "bench-boom") do
+    GPU.benchmark(n: 3, warmup: 0) { raise "bench-boom" }
+  end
+  assert_true("GPU.profiling? is false after GPU.benchmark raises", !GPU.profiling?)
+  assert_true("table counts distinct extra source lines accurately",
+              f_prof.table.include?("inc") && !f_prof.table.include?("(+2)"))
 
   # -- memory and the GC --
   #

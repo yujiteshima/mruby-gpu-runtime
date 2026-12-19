@@ -30,8 +30,11 @@ static void no_batch_begin(VkCommandBuffer cmd) { (void)cmd; }
 static int  no_batch_full(void) { return 0; }
 static void no_dispatch(VkCommandBuffer cmd, uint32_t index, const char *label,
                         uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                        GpuBuffer **bufs, uint32_t num_storage,
+                        GpuBuffer **uniforms, uint32_t num_uniform,
                         uint64_t record_start) {
   (void)cmd; (void)index; (void)label; (void)group_x; (void)group_y; (void)group_z;
+  (void)bufs; (void)num_storage; (void)uniforms; (void)num_uniform;
   (void)record_start;
 }
 static void no_batch_done(GpuFlushReason why, uint64_t start, uint64_t end, int ok) {
@@ -474,6 +477,7 @@ long gpu_dispatch_pipeline(
   vkCmdDispatch(cmd, group_x, group_y, group_z);
   if (gpu_profiling) {
     gpu_profiler->dispatch(cmd, g_ctx.batch_dispatches, label, group_x, group_y, group_z,
+                           bufs, num_storage, uniforms, layout->uniform_buffers,
                            record_start);
   }
   if (push_size > 0) {

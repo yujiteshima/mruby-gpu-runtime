@@ -132,12 +132,19 @@ The four dispatches ran in one batch, and the host waited once, at `to_a`. On th
 
 | | |
 |---|---|
-| `GPU.profile(timestamps: true) { ... }` | Runs the block and returns a `GPU::Profile`. `timestamps: false` times the dispatches on the CPU side even where the device has timestamp queries. |
+| `GPU.profile(timestamps: true, bandwidth: false) { ... }` | Runs the block and returns a `GPU::Profile`. `timestamps: false` times the dispatches on the CPU side even where the device has timestamp queries. `bandwidth: true` runs `GPU.measure_bandwidth` before the block starts if no measurement is cached yet. |
 | `GPU.profiling?` | `true` while a `GPU.profile` block runs. |
-| `#table` | The text above. |
+| `GPU.benchmark(n: 100, warmup: 5, timestamps: true) { ... }` | Runs the block `warmup` times, then measures `n` repeats, returning a `Hash` (`:n`, `:warmup`, `:device`, `:clock`, `:cpu`, `:gpu`) with mean, sample stddev, min, median, max and `:times_us` (in microseconds). `:gpu` is `nil` when timestamps are disabled, unavailable, or unusable. `to_s` formats the summary. |
+| `GPU.measure_bandwidth(bytes: 4 << 20, iterations: 10, timestamps: true)` | Times `vkCmdCopyBuffer` between two temporary buffers (`2 * bytes` transferred per iteration), caches the median SI GB/s (`10^9 B/s`) until device shutdown, and returns `{bytes:, transferred_bytes:, iterations:, time_us:, bandwidth_gb_s:, clock:}`. Uses device-local memory when available and never fabricates a peak bandwidth. |
+| `GPU.measured_bandwidth` | The cached GB/s from `GPU.measure_bandwidth`, or `nil` if not measured yet. |
+| `GPU.counters` | Inspects `VK_KHR_performance_query` availability and returns `{supported:, extension:, sampling:, reason:, count:, counters:}`. |
+| `#table` / `#to_s` | The text table, including bytes, effective GB/s, ratio to measured device bandwidth, source locations, fusion suggestions, and performance counter status. |
 | `#trace` | The Chrome trace JSON, as a String. |
 | `#write_trace(path)` | Writes `#trace` to a file and returns the path. |
-| `#dispatches` | `[{label:, batch:, time_us:, clock:, groups:}, ...]` in the order they were recorded. |
+| `#dispatches` | `[{label:, source:, batch:, time_us:, clock:, groups:, bytes:, bandwidth_gb_s:, bandwidth_ratio:}, ...]` in the order they were recorded. |
+| `#fusion_suggestions` | `[{start:, count:, labels:, batch:, elements:, bytes:, time_us:, source:}, ...]` for consecutive element-wise dispatches in one batch on same-sized arrays sharing a buffer that `GPU.fuse` could combine. |
+| `#measured_bandwidth` | The cached device bandwidth in GB/s at the time the profile ended, or `nil`. |
+| `#counters` | Snapshot of `GPU.counters` at the time the profile ended. |
 | `#waits` | `[{reason:, batch:, dispatches:, time_us:, gpu_us:}, ...]`, one for each batch. |
 | `#transfers` | `[{bytes:, time_us:}, ...]`, one for each mapping. |
 | `#clock` | `:gpu` (timestamp queries) or `:cpu`: which kind of time the dispatches have. |
@@ -145,7 +152,11 @@ The four dispatches ran in one batch, and the host waited once, at `to_a`. On th
 
 What is recorded:
 
-- **A dispatch** is named by the label its gem gave `gpu_rt_dispatch` (`"scale"`, `"adds"`, `"kernel"`, ...), or else its pipeline's label.
+- **A dispatch** is named by the label its gem gave `gpu_rt_dispatch` (`"scale"`, `"adds"`, `"kernel"`, ...), or else its pipeline's label. The profiler also records:
+  - **Source line** (`:source`): the Ruby `file:line` that issued the dispatch, read from mruby's call stack (skipping `gpu_runtime.rb` and `mrblib/gpu_*.rb` wrapper frames when a caller exists; `nil` when debug info is absent).
+  - **Bytes and bandwidth** (`:bytes`, `:bandwidth_gb_s`, `:bandwidth_ratio`): `:bytes` is the sum of the logical sizes of distinct buffers (storage and uniform) bound to the dispatch, because Vulkan descriptors do not distinguish read-only from read-write access. Effective bandwidth is `bytes / ns` (SI GB/s), or `nil` when bytes or duration is 0. `:bandwidth_ratio` divides that by `GPU.measured_bandwidth` when measured, and is `nil` otherwise.
+- **Fusion suggestions** (`#fusion_suggestions`) find runs of two or more consecutive dispatches in the same batch whose storage buffers share a positive element count and identical workgroup dimensions, where each adjacent pair shares a storage buffer and the labels are not already fused (`"fuse"`) or known non-element-wise ops (`"sum"`, `"sum_int"`, `"dot"`, `"reduce"`, `"cmag"`, `"matmul"`, `"conv"`, `"transpose"`, `"sort"`, `"scan"`, `"hist"`, `"histogram"`, or `"fft_*"`, `"sum_*"`, `"reduce_*"`).
+- **Hardware performance counters** (`GPU.counters`, `#counters`) query Vulkan's `VK_KHR_performance_query` extension honestly via `vkGetPhysicalDeviceFeatures2` and `vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR`. On devices without it (such as lavapipe and MoltenVK), `:supported` is `false` with `:reason` explaining why and `:counters` empty. Where supported, counter metadata (`:index`, `:name`, `:category`, `:description`, `:unit`, `:scope`, `:storage`) is enumerated; per-dispatch counter sampling is not enabled (`:sampling` is always `false`). Because lavapipe and MoltenVK do not expose `VK_KHR_performance_query`, the counter-enumeration path could not be exercised on real hardware counters here.
 - **A wait** is the host ending a batch, submitting it and waiting for its fence. Its reason says why the batch ran then: `:sync` (`GPU.sync`, `gpu_rt_sync`), `:buffer` (a buffer the batch uses was mapped or synced, as by `to_a`), `:descriptor_sets` or `:push_constants` (the batch was full), `:eager` (`GPU.sync_mode = :eager`), `:sync_mode` (setting `:eager`), `:profile` (the end of a block) or `:memory` (a GC that the runtime started freed buffers that the batch uses; see [Memory and the GC](#memory-and-the-gc)). There is also `:timestamp_queries`, for a batch with more dispatches than the profiler has queries, which the descriptor sets do not allow today. `gpu_us` is how long the GPU was busy with it, when there are timestamps.
 - **A transfer** is one mapping of a buffer, from `gpu_rt_buffer_map` to `gpu_rt_buffer_unmap`. Every read and write of narray goes through one. Its bytes are the buffer's size, and its time starts after the wait the mapping may cause, which is a wait of its own.
 
@@ -157,7 +168,9 @@ What is recorded:
 |---|---|
 | host | the block (`GPU.profile`), the recording of each dispatch (`record scale`), each transfer (`map`) |
 | wait | each wait for a batch, named by its reason (`wait (buffer)`) |
-| GPU | each dispatch, named by its label; the track's name says which kind of time it has |
+| GPU | each dispatch, named by its label, with `source`, `bytes`, `bandwidth_gb_s`, `bandwidth_ratio`, and `fusion_group` (when part of a fusion suggestion) in `args` |
+
+`otherData` carries device metadata, `measured_bandwidth_gb_s`, `measured_bandwidth_clock`, `fusion_suggestions`, and `performance_counters`.
 
 ### How the time is measured
 
