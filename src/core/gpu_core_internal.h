@@ -54,6 +54,7 @@ typedef struct gpu_rt_buffer {
   int mapped;               /* between gpu_core_buffer_map and gpu_core_buffer_unmap */
   int stress_freed;         /* the stress switch's collection released it: its device buffer
                              * goes back to the device, not to the pool (gpu_buffer.c) */
+  uint64_t id;              /* unique per creation, for profiler dependency tracking */
 } GpuBuffer;
 
 /* Descriptor sets the pool holds. A batch that needs more is flushed early,
@@ -383,10 +384,12 @@ typedef struct gpu_core_profiler {
   int  (*batch_full)(void);
 
   /* A dispatch was just recorded into `cmd`, as dispatch `index` of the
-   * batch (0 for the first). `record_start` is when the host started to
-   * record it. */
+   * batch (0 for the first). `bufs` and `uniforms` are the bound buffers for
+   * the dispatch. `record_start` is when the host started to record it. */
   void (*dispatch)(VkCommandBuffer cmd, uint32_t index, const char *label,
                    uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                   GpuBuffer **bufs, uint32_t num_storage,
+                   GpuBuffer **uniforms, uint32_t num_uniform,
                    uint64_t record_start);
 
   /* The batch has run (or failed to, when `ok` is 0): the host waited for
