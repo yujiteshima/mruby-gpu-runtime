@@ -276,13 +276,21 @@ typedef struct gpu_rt_buffer_desc {
  * (GPU_RT_FEATURE_STORAGE_8BIT) can therefore declare a uint8 or uint16
  * buffer as `uint data[]` and unpack the elements itself. The bytes between
  * gpu_rt_buffer_size() and the next multiple of 4 are undefined, can be
- * written through the mapping, and no element lives there. */
+ * written through the mapping, and no element lives there.
+ *
+ * A dispatch binds a storage buffer whole, and the device bounds what one
+ * binding covers (maxStorageBufferRange; Vulkan guarantees 128 MiB). So
+ * gpu_rt_buffer_create() also raises ArgumentError for a storage buffer whose
+ * memory, in whole 32-bit words, is larger than that. GPU.info reports the
+ * limit as :max_storage_buffer_size, and a gem with a core reads it with
+ * gpu_core_max_storage_buffer_size(). */
 
 /* Create a buffer. Its contents are undefined until written: the runtime
  * may hand out the memory of a buffer that was freed, with the bytes its
  * last owner left (README.md, "The buffer pool"). The host can always map
- * it. Raises ArgumentError for a bad description and
- * GPU::OutOfMemoryError when the device cannot provide the memory.
+ * it. Raises ArgumentError for a bad description and for a storage buffer
+ * larger than the device binds, and GPU::OutOfMemoryError when the device
+ * cannot provide the memory.
  *
  * The caller owns the returned buffer until it passes it to
  * gpu_rt_buffer_wrap() or gpu_rt_buffer_release(). Do one of them before

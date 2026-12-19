@@ -327,6 +327,7 @@ puts "device: #{info[:device]} (#{info[:backend]} #{info[:api_version]})"
 puts "devices: #{devices.map { |d| "#{d[:index]}: #{d[:name]} (#{d[:type]})" }.join(", ")}"
 puts "MRUBY_GPU_DEVICE=#{env}" if env
 puts "features: #{info[:features].inspect}"
+puts "max_storage_buffer_size: #{info[:max_storage_buffer_size]}"
 puts
 
 # ---- the device in use ----
@@ -375,6 +376,9 @@ assert_true("GPU.info[:api_version] looks like 1.x.y",
 assert_true("GPU.info[:max_workgroups] is positive",
             info[:max_workgroups].is_a?(Integer) && info[:max_workgroups] > 0,
             info[:max_workgroups].inspect)
+assert_true("GPU.info[:max_storage_buffer_size] is at least what Vulkan guarantees, 128 MiB",
+            info[:max_storage_buffer_size].is_a?(Integer) && info[:max_storage_buffer_size] >= 1 << 27,
+            info[:max_storage_buffer_size].inspect)
 assert_true("GPU.device_name matches GPU.info[:device]",
             GPU.device_name == info[:device], GPU.device_name.inspect)
 
@@ -737,6 +741,80 @@ if Object.const_defined?(:GPURuntimeTest)
     B.typed(i32, [0xffffffff, 0xffffffff, 0xffffffff])
   end
 
+  # -- the largest storage buffer --
+  #
+  # A dispatch binds a storage buffer whole, and one binding covers at most
+  # maxStorageBufferRange bytes, so the core refuses a larger storage buffer
+  # when it is created (src/core/gpu_buffer.c, "The largest storage buffer").
+  # The tests lower the limit to 64 KiB, as a device with that limit has it.
+  #
+  # assert_created is assert_true for a condition that creates a buffer: a
+  # raise, such as a refusal that should not happen, fails that check, and
+  # the tests after it still run.
+  def assert_created(label, detail = "false")
+    begin
+      cond = yield
+    rescue => e
+      return ng(label, "#{e.class}: #{e.message}")
+    end
+    assert_true(label, cond, detail)
+  end
+  storage, uniform = 1, 2
+  device_limit = info[:max_storage_buffer_size]
+  T.limit_storage_buffers(65536)
+  assert_true("a test can lower the largest storage buffer, and GPU.info reports the lower limit",
+              GPU.info[:max_storage_buffer_size] == 65536, GPU.info[:max_storage_buffer_size].inspect)
+  assert_created("a storage buffer at the limit is created") { B.with_usage(65536, storage).bytesize == 65536 }
+  before = GPU.memory
+  assert_raise_message("one word more -> ArgumentError naming the size and the limit", ArgumentError,
+                       "gpu_rt_buffer_create", "a storage buffer of 65540 bytes", "the most on this device is 65536",
+                       "gpu_core_test_limit_storage_buffers") { B.with_usage(65540, storage) }
+  after = GPU.memory
+  assert_true("a refused buffer asks the device for nothing, and takes nothing from the pool",
+              [:buffers, :pool_hits, :pool_misses].all? { |k| after[k] == before[k] }, [before, after].inspect)
+  assert_raise_message("a buffer for storage and uniform use is checked too", ArgumentError,
+                       "65540 bytes") { B.with_usage(65540, storage | uniform) }
+  assert_created("a uniform buffer is not a storage buffer: a dispatch checks its own limit") do
+    B.with_usage(65540, uniform).bytesize == 65540
+  end
+  assert_raise_message("a shape whose bytes pass the limit -> ArgumentError", ArgumentError,
+                       "a storage buffer of 66048 bytes") { B.typed(f32, [128, 129]) }
+  assert_created("65533 uint8 take 65536 bytes of memory, in whole 32-bit words, and fit") do
+    B.typed(u8, nil, 65533).bytesize == 65533
+  end
+  assert_raise_message("65537 uint8 do not", ArgumentError, "a storage buffer of 65537 bytes") { B.typed(u8, nil, 65537) }
+  assert_raise_message("a buffer that a gem's core creates is refused the same way", ArgumentError,
+                       "a storage buffer of 65540 bytes", "65536") { T.core_buffer(65540, storage) }
+  # A limit that is not whole words, as MoltenVK's 4294967295 is: the
+  # binding covers the buffer's memory, so the limit itself and sizes up to
+  # 2 bytes below it do not fit either.
+  T.limit_storage_buffers(65535)
+  assert_raise_message("at a limit of 65535 bytes, 65533 uint8 take 65536 -> ArgumentError that says so",
+                       ArgumentError, "65533 bytes takes 65536 in whole 32-bit words",
+                       "the most on this device is 65535") { B.typed(u8, nil, 65533) }
+  assert_created("and 65532 fit") { B.typed(u8, nil, 65532).bytesize == 65532 }
+  T.limit_storage_buffers(device_limit + 1)
+  assert_true("a limit above the device's leaves the device's",
+              GPU.info[:max_storage_buffer_size] == device_limit, GPU.info[:max_storage_buffer_size].inspect)
+  T.limit_storage_buffers(65536)
+  T.limit_storage_buffers(0)
+  assert_created("0 is the device's limit again", GPU.info[:max_storage_buffer_size].inspect) do
+    GPU.info[:max_storage_buffer_size] == device_limit && B.with_usage(65540, storage).bytesize == 65540
+  end
+  T.limit_storage_buffers(65536)
+  T.limit_storage_buffers(-1)
+  assert_true("and so is a negative number", GPU.info[:max_storage_buffer_size] == device_limit)
+  # Past the device's own limit. The core refuses these before it asks the
+  # device for memory, so they cost nothing on any device.
+  over = device_limit - device_limit % 4 + 4
+  assert_raise_message("a storage buffer one word past the device's limit -> ArgumentError",
+                       ArgumentError, "#{over} bytes", "the most on this device is #{device_limit}",
+                       "maxStorageBufferRange") { B.with_usage(over, storage) }
+  if device_limit % 4 != 0   # MoltenVK: 4294967295
+    assert_raise_message("#{device_limit} uint8, at a limit that is not whole words, take one word more",
+                         ArgumentError, "takes #{over} in whole 32-bit words") { B.typed(u8, nil, device_limit) }
+  end
+
   GPU.sync
   img = B.typed(u8, [3, 3]).write_bytes("\x00\x01\x7f\x80\x81\xfe\xff\x10\x20")
   wide = T.widen(img)
@@ -863,12 +941,14 @@ if Object.const_defined?(:GPURuntimeTest)
 
   # A buffer no device can provide: 2**50 bytes is past any address space, and
   # small enough that no driver's size arithmetic wraps around. As a matrix,
-  # because one dimension holds less than that: the description is a valid
-  # one, and it is the device that refuses.
+  # because one dimension holds less than that, and as a uniform buffer,
+  # because the core refuses a storage buffer past maxStorageBufferRange
+  # before it asks the device: the description is a valid one, and it is the
+  # device that refuses.
   assert_raise_message("a buffer the device cannot provide -> GPU::OutOfMemoryError",
                        GPU::OutOfMemoryError, "creating a buffer of #{1 << 50} bytes", "failed",
                        "VkResult -") do
-    B.typed(0, [1 << 20, 1 << 28])   # float32
+    B.typed(f32, [1 << 20, 1 << 28], 0, -1, uniform)
   end
   assert_true("and the device works after it", B.floats(2).write([1, 2]).read == [1.0, 2.0])
 
@@ -877,8 +957,9 @@ if Object.const_defined?(:GPURuntimeTest)
   # binding_test.c is written as the binding of a gem whose core creates its
   # buffers, and raises what that core reports with gpu_mrb_raise_last, from
   # gpu_runtime.h. A failure must come out as the class and the message that
-  # gpu_rt_buffer_create raises for it: a description that is not right, and
-  # a buffer the device cannot provide.
+  # gpu_rt_buffer_create raises for it: a description that is not right, a
+  # storage buffer past the device's limit, and a buffer the device cannot
+  # provide.
   def raised_by
     yield
     nil
@@ -889,7 +970,9 @@ if Object.const_defined?(:GPURuntimeTest)
    ["usage 0", [16, 0], -> { B.with_usage(16, 0) }],
    ["unknown usage bits", [16, 6], -> { B.with_usage(16, 6) }],
    ["a size that disagrees with the shape", [12, 1, u8, [4]], -> { B.typed(u8, [4], 12) }],
-   ["a buffer the device cannot provide", [0, 1, f32, [1 << 20, 1 << 28]], -> { B.typed(f32, [1 << 20, 1 << 28]) }],
+   ["a storage buffer past the device's limit", [over, storage], -> { B.with_usage(over, storage) }],
+   ["a buffer the device cannot provide", [0, uniform, f32, [1 << 20, 1 << 28]],
+    -> { B.typed(f32, [1 << 20, 1 << 28], 0, -1, uniform) }],
   ].each do |what, args, by_rt|
     expected_raise = raised_by(&by_rt)
     got = raised_by { T.core_buffer(*args) }
@@ -1207,7 +1290,7 @@ if Object.const_defined?(:GPURuntimeTest)
   assert_true("the next profile records only its own block",
               after.dispatches.map { |x| x[:label] } == ["axpy"], after.dispatches.inspect)
   assert_raise("a GPU::OutOfMemoryError from the device in the block keeps its class", GPU::OutOfMemoryError) do
-    GPU.profile { B.typed(0, [1 << 20, 1 << 28]) }
+    GPU.profile { B.typed(f32, [1 << 20, 1 << 28], 0, -1, uniform) }   # see "a buffer the device cannot provide"
   end
   assert_true("and the profile has ended", !GPU.profiling?)
 

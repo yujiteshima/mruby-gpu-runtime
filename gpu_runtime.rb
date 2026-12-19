@@ -112,6 +112,8 @@ module GPU
     ffi_func :gpu_core_max_uniform_buffers,    [], :int64
     ffi_func :gpu_core_max_push_constant_size, [], :int64
     ffi_func :gpu_core_max_uniform_buffer_size, [], :int64
+    ffi_func :gpu_core_max_storage_buffer_size, [], :int64
+    ffi_func :gpu_core_test_limit_storage_buffers, [:int64], :void   # for tests only
 
     ffi_func :gpu_core_devices,       [], :int64
     ffi_func :gpu_core_devices_name,  [:int64], :str
@@ -214,7 +216,8 @@ module GPU
   end
 
   # GPU.info -> { device:, api_version:, backend:, max_workgroups:,
-  #               device_index:, device_type:, features: { ... } }
+  #               max_storage_buffer_size:, device_index:, device_type:,
+  #               features: { ... } }
   def self.info
     start
     api = "#{Native.gpu_core_device_api_major}.#{Native.gpu_core_device_api_minor}." \
@@ -230,6 +233,7 @@ module GPU
       api_version: api,
       backend: Native.gpu_core_backend,
       max_workgroups: Native.gpu_core_max_workgroups,
+      max_storage_buffer_size: Native.gpu_core_max_storage_buffer_size,
       device_index: Native.gpu_core_device_index,
       device_type: Native.gpu_core_device_type_name(Native.gpu_core_device_type).to_sym,
       features: features

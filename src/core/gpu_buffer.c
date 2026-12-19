@@ -346,6 +346,25 @@ static VkResult buffer_allocate(GpuBuffer *buf, VkBufferUsageFlags vk_usage, con
   return VK_SUCCESS;
 }
 
+/* ---- The largest storage buffer ----
+ *
+ * A dispatch binds each storage buffer whole, its `bytes` (gpu_dispatch_pipeline),
+ * and Vulkan lets one storage binding cover at most maxStorageBufferRange
+ * bytes. It guarantees only 2^27 (128 MiB): lavapipe has that, V3DV on a
+ * Raspberry Pi 5 1 GiB, MoltenVK on an Apple M6 4 GiB - 1. Past it the result
+ * of a dispatch is undefined, and no device reports anything, so a larger
+ * storage buffer is refused when it is created: here, where the buffers of
+ * every gem and of both forms are made. The check comes before anything is
+ * collected or allocated for the buffer.
+ *
+ * A test lowers the limit with gpu_core_test_limit_storage_buffers, to see
+ * what a device with a smaller one refuses. */
+VkDeviceSize gpu_storage_buffer_max(void) {
+  const VkDeviceSize device = g_ctx.max_storage_buffer_size;
+  const VkDeviceSize lowered = g_ctx.storage_buffer_limit;
+  return lowered != 0 && lowered < device ? lowered : device;
+}
+
 /* ---- Create a host-visible buffer of `size` bytes ----
  *
  * Fails rather than returning a half-built buffer. Whatever exists is
@@ -363,6 +382,30 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
    * uint[] on a device without 8-bit or 16-bit storage access. */
   VkDeviceSize bytes = (size + 3) & ~(VkDeviceSize)3;
   if (bytes == 0) bytes = sizeof(float); /* avoid zero-size allocation */
+
+  /* See "The largest storage buffer" above. The memory is what the binding
+   * covers, so where the limit is not a multiple of 4 (MoltenVK's), the
+   * limit itself and sizes up to 2 bytes below it are refused too, and the
+   * message says why. */
+  if (usage & GPU_CORE_BUFFER_STORAGE) {
+    const VkDeviceSize most = gpu_storage_buffer_max();
+    if (bytes > most) {
+      const char *whose = most < g_ctx.max_storage_buffer_size
+                            ? "gpu_core_test_limit_storage_buffers" : "maxStorageBufferRange";
+      if (size <= most) {
+        gpu_core_fail(GPU_CORE_ARGUMENT,
+          "gpu_rt_buffer_create: a storage buffer of %llu bytes takes %llu in whole 32-bit words, "
+          "and the most on this device is %llu (%s)",
+          (unsigned long long)size, (unsigned long long)bytes, (unsigned long long)most, whose);
+      } else {
+        gpu_core_fail(GPU_CORE_ARGUMENT,
+          "gpu_rt_buffer_create: a storage buffer of %llu bytes, and the most on this device is "
+          "%llu (%s)",
+          (unsigned long long)size, (unsigned long long)most, whose);
+      }
+      return NULL;
+    }
+  }
 
   VkBufferUsageFlags vk_usage = 0;
   if (usage & GPU_CORE_BUFFER_STORAGE) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;

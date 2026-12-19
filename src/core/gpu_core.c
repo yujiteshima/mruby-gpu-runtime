@@ -81,6 +81,15 @@ int64_t gpu_core_max_uniform_buffer_size(void) {
   return g_ctx.initialized ? (int64_t)g_ctx.max_uniform_buffer_size : 0;
 }
 
+/* gpu_buffer.c, "The largest storage buffer". */
+int64_t gpu_core_max_storage_buffer_size(void) {
+  return g_ctx.initialized ? (int64_t)gpu_storage_buffer_max() : 0;
+}
+
+void gpu_core_test_limit_storage_buffers(int64_t bytes) {
+  g_ctx.storage_buffer_limit = bytes > 0 ? (VkDeviceSize)bytes : 0;
+}
+
 /* ---- Choosing the device ---- */
 
 static GpuDeviceEntry *g_listed = NULL;   /* the last gpu_core_devices() */

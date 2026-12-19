@@ -3,14 +3,16 @@
  * capi_test.c uses gpu_runtime.h and nothing else, the way a GPU gem does.
  * This file goes past it on purpose, to the core (gpu_core.h): it records
  * failures and reads the record and the core's statistics, which a gem does
- * not need to. It raises the core's failures as every binding does, with
+ * not need to, and it lowers the largest storage buffer, which only a test
+ * does. It raises the core's failures as every binding does, with
  * gpu_mrb_raise_last from gpu_runtime.h. It serves two kinds of test:
  *
- *   - The programs that both forms run (test/spinel/test/errors_test.rb):
- *     test/spinel/gpu_runtime_test.rb defines the same functions and
- *     constants in Ruby for the binding for Spinel, so one program prints
- *     the same in mruby and in Spinel.
- *   - The tests of the stress switch in test/runtime_test.rb.
+ *   - The programs that both forms run (test/spinel/test/errors_test.rb and
+ *     storage_limit_test.rb): test/spinel/gpu_runtime_test.rb defines the
+ *     same functions and constants in Ruby for the binding for Spinel, so
+ *     one program prints the same in mruby and in Spinel.
+ *   - The tests of the stress switch and of the largest storage buffer in
+ *     test/runtime_test.rb.
  *
  * How a gem with a core uses the core and the two functions of
  * gpu_runtime.h, "A gem with a core", is binding_test.c.
@@ -76,6 +78,35 @@ static mrb_value t_last_error_reason(mrb_state *mrb, mrb_value self) {
   return string_or_nil(mrb, gpu_core_last_error_reason());
 }
 
+/* GPURuntimeTest.limit_storage_buffers(bytes) -> nil
+ * Lowers the largest storage buffer to `bytes`, so that the core refuses
+ * what a device with that maxStorageBufferRange would
+ * (gpu_core_test_limit_storage_buffers). 0, a negative number, or one above
+ * the device's limit is the device's limit again. */
+static mrb_value t_limit_storage_buffers(mrb_state *mrb, mrb_value self) {
+  mrb_int bytes;
+  mrb_get_args(mrb, "i", &bytes);
+  gpu_core_test_limit_storage_buffers((int64_t)bytes);
+  return mrb_nil_value();
+}
+
+/* GPURuntimeTest.core_buffer_size(size, usage, dtype) -> Integer
+ * Creates a buffer of `size` bytes, with one dimension, through the core, as
+ * a gem's core creates its buffers; releases it; and returns its size. A
+ * failure is raised with gpu_mrb_raise_last, as every binding raises the
+ * core's failures. */
+static mrb_value t_core_buffer_size(mrb_state *mrb, mrb_value self) {
+  mrb_int size, usage, dtype;
+  mrb_get_args(mrb, "iii", &size, &usage, &dtype);
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer *buf = gpu_core_buffer_create((size_t)size, (uint32_t)usage, (long)dtype,
+                                                0, 0, 0, 0, 0);
+  if (!buf) gpu_mrb_raise_last(mrb);
+  const size_t bytes = gpu_core_buffer_size(buf);
+  gpu_core_buffer_release(buf);
+  return mrb_int_value(mrb, (mrb_int)bytes);
+}
+
 /* GPURuntimeTest.gc_stress? -> whether GPU_CORE_GC_STRESS turned the core's
  * stress switch on. GPU.memory leaves it out, and the core knows it once the
  * device has started, so this starts the device. */
@@ -130,10 +161,16 @@ void core_test_init(mrb_state *mrb, struct RClass *t) {
   mrb_define_module_function(mrb, t, "last_error_reason", t_last_error_reason, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "gc_stress?", t_gc_stress, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "dangling", t_dangling, MRB_ARGS_NONE());
-  /* The kinds that the programs both forms run name, as GPU::Native names
-   * them in Spinel. */
+  mrb_define_module_function(mrb, t, "limit_storage_buffers", t_limit_storage_buffers, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, t, "core_buffer_size", t_core_buffer_size, MRB_ARGS_REQ(3));
+  /* The kinds, usages and dtypes that the programs both forms run name, as
+   * GPU::Native names them in Spinel. */
   mrb_define_const(mrb, t, "GPU_CORE_SHAPE", mrb_fixnum_value(GPU_CORE_SHAPE));
   mrb_define_const(mrb, t, "GPU_CORE_OUT_OF_MEMORY", mrb_fixnum_value(GPU_CORE_OUT_OF_MEMORY));
   mrb_define_const(mrb, t, "GPU_CORE_NO_MEMORY", mrb_fixnum_value(GPU_CORE_NO_MEMORY));
   mrb_define_const(mrb, t, "GPU_CORE_KIND_COUNT", mrb_fixnum_value(GPU_CORE_KIND_COUNT));
+  mrb_define_const(mrb, t, "GPU_CORE_BUFFER_STORAGE", mrb_fixnum_value(GPU_CORE_BUFFER_STORAGE));
+  mrb_define_const(mrb, t, "GPU_CORE_BUFFER_UNIFORM", mrb_fixnum_value(GPU_CORE_BUFFER_UNIFORM));
+  mrb_define_const(mrb, t, "GPU_CORE_DTYPE_FLOAT32", mrb_fixnum_value(GPU_CORE_DTYPE_FLOAT32));
+  mrb_define_const(mrb, t, "GPU_CORE_DTYPE_UINT8", mrb_fixnum_value(GPU_CORE_DTYPE_UINT8));
 }

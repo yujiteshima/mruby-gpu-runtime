@@ -87,6 +87,7 @@ puts info[:device] == GPU.device_name
 puts info[:device_type].is_a?(Symbol)
 puts info[:api_version].split(".").size
 puts info[:max_workgroups] > 0
+puts info[:max_storage_buffer_size] >= 134217728    # Vulkan guarantees 2^27 bytes
 devices = GPU.devices
 puts devices.size > 0
 index = info[:device_index]

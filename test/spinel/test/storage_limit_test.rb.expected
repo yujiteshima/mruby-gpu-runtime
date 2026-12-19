@@ -1,0 +1,17 @@
+== a limit of 65536 bytes
+65536
+65536
+ArgumentError: gpu_rt_buffer_create: a storage buffer of 65540 bytes, and the most on this device is 65536 (gpu_core_test_limit_storage_buffers)
+ArgumentError: gpu_rt_buffer_create: a storage buffer of 65540 bytes, and the most on this device is 65536 (gpu_core_test_limit_storage_buffers)
+65540
+65533
+ArgumentError: gpu_rt_buffer_create: a storage buffer of 65537 bytes, and the most on this device is 65536 (gpu_core_test_limit_storage_buffers)
+== a limit that is not whole words, as MoltenVK's 4294967295
+ArgumentError: gpu_rt_buffer_create: a storage buffer of 65533 bytes takes 65536 in whole 32-bit words, and the most on this device is 65535 (gpu_core_test_limit_storage_buffers)
+65532
+== the device's limit again
+true
+true
+true
+65540
+ArgumentError: gpu_rt_buffer_create: a storage buffer of <bytes> bytes, and the most on this device is <limit> (maxStorageBufferRange)
