@@ -2,13 +2,14 @@
 
 > **The Vulkan Compute runtime shared by mruby's GPU gems.**
 
-🚧 **Being extracted from [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray)** as part of the Ruby Association Grant 2026 project "Expanding GPU computing libraries for mruby" ([selection result](https://www.ruby.or.jp/en/news/20261102)). The API is not stable yet.
+🚧 **Being extracted from [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray)** as part of the Ruby Association Grant 2026 project "Expanding GPU computing libraries for mruby" ([selection result](https://www.ruby.or.jp/en/news/20261102)). **The C API (`include/gpu_runtime.h` and `src/core/gpu_core.h`) may change during `0.x`.**
 
 ## Status
 
 The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buffers and their memory, the descriptor layouts, pipeline creation, and the deferred batch that records dispatches and submits them once. So do the `GPU` module functions about the device and the batch: `GPU.info`, `GPU.device_name`, `GPU.sync`, `GPU.pending`, `GPU.sync_mode` and `GPU.memory`.
 
-- The C API is `include/gpu_runtime.h`: opaque handles for the context, buffers and pipelines, and functions that start with `gpu_rt_`. It is at API version 0.1 and may still change; see [Writing a gem on the C API](#writing-a-gem-on-the-c-api).
+- The C API is `include/gpu_runtime.h` (backed by the plain C core in `src/core/gpu_core.h`): opaque handles for the context, buffers and pipelines, and functions that start with `gpu_rt_`. It is at API version 0.1 and **may change during `0.x`**; see [Writing a gem on the C API](#writing-a-gem-on-the-c-api).
+- Release history is tracked in [`CHANGELOG.md`](CHANGELOG.md) (`v0.1.0` is tagged at `6cb106b`; post-`v0.1.0` changes are under `[Unreleased]`). Draft `mruby/mgem-list` registration details are in [`docs/mgem-list.md`](docs/mgem-list.md).
 - A pipeline's layout is described by value: the number of storage buffers, the number of uniform buffers and the size of the push constants, up to what the device allows (`gpu_rt_context_limits`).
 - Pipelines are cached. The same SPIR-V with the same layout is compiled once, however many times it is asked for.
 - Each buffer has a `VkDeviceMemory` of its own. A freed buffer waits in a pool, and the next buffer of its size takes it, so a loop that makes the same temporaries in every round stops asking the device for memory; see [The buffer pool](#the-buffer-pool).
@@ -30,6 +31,31 @@ The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buff
 [mruby-gpu-narray](https://github.com/yujiteshima/mruby-gpu-narray) and [mruby-gpu-kernel](https://github.com/yujiteshima/mruby-gpu-kernel) will be rebuilt on top of it. Like them, it links only against the Vulkan loader.
 
 Progress is tracked in the [GitHub Project](https://github.com/users/yujiteshima/projects/3).
+
+## Example 1
+
+[Example 1](https://github.com/yujiteshima/mruby-gpu-examples) (`example1/lowpass.rb` and `example1/lowpass_loop.rb`) runs a 2-D FFT low-pass filter on 640x480 camera frames (central 256x256 crop). From `mruby-gpu-runtime`, it uses:
+
+- **Vulkan device and context** (Vulkan initializes on first GPU use; `lowpass_loop.rb` calls `GPU.info` to print `:device` and `:backend`).
+- **Device buffers** allocated under the hood by `mruby-gpu-narray`, `mruby-gpu-kernel`, `mruby-gpu-camera`, and `mruby-gpu-image`.
+- **Batched deferred dispatch** shared across all GPU gems: each frame records 26 dispatches across 2 batches (one wait when `out.colormap` reads `out` back to determine limits, and one when `write_png` reads the colors).
+- **GC-aware device memory and the buffer pool**: `lowpass_loop.rb` contains no `GC.start`, yet runs continuously without exhausting device memory and reuses freed buffers across frames (Raspberry Pi 5 measurements are in [The buffer pool](#the-buffer-pool)).
+- **Profiling** (`GPU.profile` in `lowpass_loop.rb`): records per-frame GPU time from timestamp queries (or CPU-side fallback), wall time, dispatch count, wait count, and prints `prof.table` for the last frame.
+
+## Supported devices
+
+The table below reflects what has been measured and recorded in [`mruby-gpu-narray/docs/devices/`](https://github.com/yujiteshima/mruby-gpu-narray/blob/main/docs/devices/README.md) and in CI:
+
+| Device | Driver | Status |
+|---|---|---|
+| Raspberry Pi 5 (`V3D 7.1.10.2`) | V3DV (Mesa 25.2.8) | Verified; recorded 2026-12-12 (`storage_8bit`, `timestamp_query`, `subgroups`, `memory_budget`) |
+| Apple M6 | MoltenVK 1.4.2 | Verified; recorded 2026-12-12 (`storage_8bit`, `timestamp_query`, `subgroups`, `memory_budget`; runtime sees Vulkan 1.1) |
+| Linux `x86_64` (`ubuntu-24.04` CI) | Mesa lavapipe 25.2.8 (`llvmpipe`, 256-bit) | Verified in CI; recorded 2026-12-12 |
+| Linux `arm64` (`ubuntu-24.04-arm` CI) | Mesa lavapipe 25.2.8 (`llvmpipe`, 128-bit) | Verified in CI; recorded 2026-12-12 |
+| Jetson AGX Orin | — | Not recorded yet |
+| GeForce GTX 1080 Ti | — | Not recorded yet |
+
+On Apple M6 through the Android Emulator 37.3.10 with KosmicKrisp (Mesa 26.3.0-devel), `maxStorageBufferRange` is `4294967295`, but timestamp queries are broken (3 profiler tests fail; see [How the time is measured](#how-the-time-is-measured)).
 
 ## Devices and features
 
@@ -292,7 +318,7 @@ GPU.memory
 
 ## Depending on it
 
-mruby-gpu-narray builds on this gem, and mruby-gpu-kernel and the coming image and camera gems will too. Until this gem is on mgem-list, such a gem names the GitHub repository and the branch in its `mrbgem.rake`:
+mruby-gpu-narray builds on this gem, and mruby-gpu-kernel and the coming image and camera gems will too. Until this gem is on mgem-list (see [`docs/mgem-list.md`](docs/mgem-list.md)), such a gem names the GitHub repository and the branch in its `mrbgem.rake`:
 
 ```ruby
 spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
