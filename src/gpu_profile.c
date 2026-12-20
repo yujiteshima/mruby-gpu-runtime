@@ -435,6 +435,10 @@ static mrb_value profile_dispatches(mrb_state *mrb, mrb_value self) {
          gpu_core_profile_dispatch_has_bandwidth_ratio(r, i)
            ? mrb_float_value(mrb, (mrb_float)gpu_core_profile_dispatch_bandwidth_ratio(r, i))
            : mrb_nil_value());
+    const char *bn = gpu_core_profile_dispatch_bottleneck(r, i);
+    const char *hint = gpu_core_profile_dispatch_hint(r, i);
+    hset(mrb, h, "bottleneck", bn ? sym(mrb, bn) : mrb_nil_value());
+    hset(mrb, h, "hint", hint ? mrb_str_new_cstr(mrb, hint) : mrb_nil_value());
     mrb_ary_push(mrb, ary, h);
     mrb_gc_arena_restore(mrb, ai);
   }
@@ -548,6 +552,153 @@ static mrb_value profile_write_trace(mrb_state *mrb, mrb_value self) {
   return path;
 }
 
+static mrb_value profile_html(mrb_state *mrb, mrb_value self) {
+  const char *s = gpu_core_profile_html(get_profile(mrb, self));
+  if (!s) gpu_mrb_raise_last(mrb);
+  return mrb_str_new_cstr(mrb, s);
+}
+
+static mrb_value profile_write_html(mrb_state *mrb, mrb_value self) {
+  mrb_value path;
+  mrb_get_args(mrb, "S", &path);
+  const char *p = mrb_string_value_cstr(mrb, &path);
+  if (gpu_core_profile_write_html(get_profile(mrb, self), p) != 0) {
+    gpu_mrb_raise_last(mrb);
+  }
+  return path;
+}
+
+static mrb_value profile_roofline(mrb_state *mrb, mrb_value self) {
+  gpu_core_profile *r = get_profile(mrb, self);
+  long avail = gpu_core_profile_roofline_available(r);
+  mrb_value h = mrb_hash_new(mrb);
+  hset(mrb, h, "available", mrb_bool_value(avail ? TRUE : FALSE));
+  hset(mrb, h, "measured_bandwidth_gb_s",
+       avail ? mrb_float_value(mrb, (mrb_float)gpu_core_profile_measured_bandwidth(r))
+             : mrb_nil_value());
+  hset(mrb, h, "measured_bandwidth_clock",
+       avail ? sym(mrb, gpu_core_profile_roofline_bw_clock_gpu(r) ? "gpu" : "cpu")
+             : mrb_nil_value());
+
+  mrb_value sum = mrb_hash_new(mrb);
+  hset(mrb, sum, "memory_bound", mrb_fixnum_value((mrb_int)gpu_core_profile_roofline_count(r, 1)));
+  hset(mrb, sum, "launch_bound", mrb_fixnum_value((mrb_int)gpu_core_profile_roofline_count(r, 2)));
+  hset(mrb, sum, "compute_bound", mrb_fixnum_value((mrb_int)gpu_core_profile_roofline_count(r, 3)));
+  hset(mrb, sum, "unclassified", mrb_fixnum_value((mrb_int)gpu_core_profile_roofline_count(r, 0)));
+  hset(mrb, h, "summary", sum);
+
+  long nops = gpu_core_profile_roofline_op_count(r);
+  mrb_value ops = mrb_ary_new_capa(mrb, (mrb_int)nops);
+  for (long i = 0; i < nops; i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value oh = mrb_hash_new(mrb);
+    hset(mrb, oh, "label", mrb_str_new_cstr(mrb, gpu_core_profile_roofline_op_label(r, i)));
+    hset(mrb, oh, "count", mrb_fixnum_value((mrb_int)gpu_core_profile_roofline_op_calls(r, i)));
+    hset(mrb, oh, "time_us", mrb_float_value(mrb, (mrb_float)gpu_core_profile_roofline_op_time_us(r, i)));
+    hset(mrb, oh, "bytes", i64_value(mrb, gpu_core_profile_roofline_op_bytes(r, i)));
+    hset(mrb, oh, "bandwidth_gb_s",
+         gpu_core_profile_roofline_op_has_bw(r, i)
+           ? mrb_float_value(mrb, (mrb_float)gpu_core_profile_roofline_op_bw_gb_s(r, i))
+           : mrb_nil_value());
+    hset(mrb, oh, "bandwidth_ratio",
+         gpu_core_profile_roofline_op_has_ratio(r, i)
+           ? mrb_float_value(mrb, (mrb_float)gpu_core_profile_roofline_op_ratio(r, i))
+           : mrb_nil_value());
+    const char *bn = gpu_core_profile_roofline_op_bottleneck(r, i);
+    const char *hint = gpu_core_profile_roofline_op_hint(r, i);
+    hset(mrb, oh, "bottleneck", bn ? sym(mrb, bn) : mrb_nil_value());
+    hset(mrb, oh, "hint", hint ? mrb_str_new_cstr(mrb, hint) : mrb_nil_value());
+    mrb_ary_push(mrb, ops, oh);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  hset(mrb, h, "operations", ops);
+  return h;
+}
+
+static mrb_value profile_memory(mrb_state *mrb, mrb_value self) {
+  gpu_core_profile *r = get_profile(mrb, self);
+  mrb_value h = mrb_hash_new(mrb);
+  hset(mrb, h, "start_bytes", i64_value(mrb, gpu_core_profile_mem_start_bytes(r)));
+  hset(mrb, h, "end_bytes", i64_value(mrb, gpu_core_profile_mem_end_bytes(r)));
+  hset(mrb, h, "start_live_bytes", i64_value(mrb, gpu_core_profile_mem_start_live_bytes(r)));
+  hset(mrb, h, "end_live_bytes", i64_value(mrb, gpu_core_profile_mem_end_live_bytes(r)));
+  hset(mrb, h, "peak_bytes", i64_value(mrb, gpu_core_profile_mem_peak_bytes(r)));
+  hset(mrb, h, "peak_live_bytes", i64_value(mrb, gpu_core_profile_mem_peak_live_bytes(r)));
+  hset(mrb, h, "allocs", mrb_fixnum_value((mrb_int)gpu_core_profile_mem_allocs(r)));
+  hset(mrb, h, "frees", mrb_fixnum_value((mrb_int)gpu_core_profile_mem_frees(r)));
+  hset(mrb, h, "alloc_bytes", i64_value(mrb, gpu_core_profile_mem_alloc_bytes(r)));
+  hset(mrb, h, "pool_hits", mrb_fixnum_value((mrb_int)gpu_core_profile_mem_pool_hits(r)));
+  hset(mrb, h, "pool_misses", mrb_fixnum_value((mrb_int)gpu_core_profile_mem_pool_misses(r)));
+  hset(mrb, h, "pool_hit_rate",
+       gpu_core_profile_mem_has_pool_hit_rate(r)
+         ? mrb_float_value(mrb, (mrb_float)gpu_core_profile_mem_pool_hit_rate(r))
+         : mrb_nil_value());
+  hset(mrb, h, "gc_count", mrb_fixnum_value((mrb_int)gpu_core_profile_gc_count(r)));
+  hset(mrb, h, "gc_total_us", mrb_float_value(mrb, (mrb_float)gpu_core_profile_gc_total_us(r)));
+  hset(mrb, h, "gc_max_us", mrb_float_value(mrb, (mrb_float)gpu_core_profile_gc_max_us(r)));
+
+  long ng = gpu_core_profile_gc_count(r);
+  mrb_value gcs = mrb_ary_new_capa(mrb, (mrb_int)ng);
+  for (long i = 0; i < ng; i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value gh = mrb_hash_new(mrb);
+    hset(mrb, gh, "reason", sym(mrb, gpu_core_profile_gc_reason(r, i)));
+    hset(mrb, gh, "start_us", mrb_float_value(mrb, (mrb_float)gpu_core_profile_gc_start_us(r, i)));
+    hset(mrb, gh, "time_us", mrb_float_value(mrb, (mrb_float)gpu_core_profile_gc_time_us(r, i)));
+    hset(mrb, gh, "bytes_before", i64_value(mrb, gpu_core_profile_gc_bytes_before(r, i)));
+    hset(mrb, gh, "bytes_after", i64_value(mrb, gpu_core_profile_gc_bytes_after(r, i)));
+    hset(mrb, gh, "bytes_freed", i64_value(mrb, gpu_core_profile_gc_bytes_freed(r, i)));
+    hset(mrb, gh, "buffers_freed", mrb_fixnum_value((mrb_int)gpu_core_profile_gc_buffers_freed(r, i)));
+    hset(mrb, gh, "graveyard_bytes", i64_value(mrb, gpu_core_profile_gc_graveyard_bytes(r, i)));
+    mrb_ary_push(mrb, gcs, gh);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  hset(mrb, h, "gc_events", gcs);
+
+  long ns = gpu_core_profile_alloc_site_count(r);
+  mrb_value sites = mrb_ary_new_capa(mrb, (mrb_int)ns);
+  for (long i = 0; i < ns; i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value sh = mrb_hash_new(mrb);
+    const char *src = gpu_core_profile_alloc_site_source(r, i);
+    hset(mrb, sh, "source", src ? mrb_str_new_cstr(mrb, src) : mrb_nil_value());
+    hset(mrb, sh, "count", mrb_fixnum_value((mrb_int)gpu_core_profile_alloc_site_allocs(r, i)));
+    hset(mrb, sh, "total_bytes", i64_value(mrb, gpu_core_profile_alloc_site_total_bytes(r, i)));
+    hset(mrb, sh, "max_bytes", i64_value(mrb, gpu_core_profile_alloc_site_max_bytes(r, i)));
+    hset(mrb, sh, "pool_hits", mrb_fixnum_value((mrb_int)gpu_core_profile_alloc_site_pool_hits(r, i)));
+    hset(mrb, sh, "pool_misses", mrb_fixnum_value((mrb_int)gpu_core_profile_alloc_site_pool_misses(r, i)));
+    mrb_ary_push(mrb, sites, sh);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  hset(mrb, h, "alloc_sites", sites);
+
+  long nm = gpu_core_profile_mem_event_count(r);
+  mrb_value tl = mrb_ary_new_capa(mrb, (mrb_int)nm);
+  for (long i = 0; i < nm; i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value eh = mrb_hash_new(mrb);
+    const char *src = gpu_core_profile_mem_event_source(r, i);
+    hset(mrb, eh, "time_us", mrb_float_value(mrb, (mrb_float)gpu_core_profile_mem_event_time_us(r, i)));
+    hset(mrb, eh, "kind", sym(mrb, gpu_core_profile_mem_event_kind(r, i)));
+    hset(mrb, eh, "bytes", i64_value(mrb, gpu_core_profile_mem_event_bytes(r, i)));
+    hset(mrb, eh, "live_bytes", i64_value(mrb, gpu_core_profile_mem_event_live_bytes(r, i)));
+    hset(mrb, eh, "pool_bytes", i64_value(mrb, gpu_core_profile_mem_event_pool_bytes(r, i)));
+    hset(mrb, eh, "total_bytes", i64_value(mrb, gpu_core_profile_mem_event_total_bytes(r, i)));
+    hset(mrb, eh, "source", src ? mrb_str_new_cstr(mrb, src) : mrb_nil_value());
+    mrb_ary_push(mrb, tl, eh);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  hset(mrb, h, "timeline", tl);
+
+  long nw = gpu_core_profile_mem_warning_count(r);
+  mrb_value warns = mrb_ary_new_capa(mrb, (mrb_int)nw);
+  for (long i = 0; i < nw; i++) {
+    mrb_ary_push(mrb, warns, mrb_str_new_cstr(mrb, gpu_core_profile_mem_warning(r, i)));
+  }
+  hset(mrb, h, "warnings", warns);
+  return h;
+}
+
 static mrb_value profile_inspect(mrb_state *mrb, mrb_value self) {
   gpu_core_profile *r = (gpu_core_profile *)mrb_data_get_ptr(mrb, self, &profile_type);
   if (!r) return mrb_str_new_lit(mrb, "#<GPU::Profile>");
@@ -574,6 +725,8 @@ void gpu_profile_define(mrb_state *mrb, struct RClass *gpu) {
   mrb_undef_class_method(mrb, c, "new");
   mrb_define_method(mrb, c, "dispatches",         profile_dispatches,         MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "fusion_suggestions", profile_fusion_suggestions, MRB_ARGS_NONE());
+  mrb_define_method(mrb, c, "roofline",           profile_roofline,           MRB_ARGS_NONE());
+  mrb_define_method(mrb, c, "memory",             profile_memory,             MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "measured_bandwidth", profile_measured_bandwidth, MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "counters",           profile_counters,           MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "waits",              profile_waits,              MRB_ARGS_NONE());
@@ -584,5 +737,7 @@ void gpu_profile_define(mrb_state *mrb, struct RClass *gpu) {
   mrb_define_method(mrb, c, "to_s",               profile_table,              MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "trace",              profile_trace,              MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "write_trace",        profile_write_trace,        MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, c, "html",               profile_html,               MRB_ARGS_NONE());
+  mrb_define_method(mrb, c, "write_html",         profile_write_html,         MRB_ARGS_REQ(1));
   mrb_define_method(mrb, c, "inspect",            profile_inspect,            MRB_ARGS_NONE());
 }

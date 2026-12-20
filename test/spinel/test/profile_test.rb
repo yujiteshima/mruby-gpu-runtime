@@ -74,6 +74,35 @@ rescue SystemCallError => e
   puts "#{e.is_a?(SystemCallError)} #{e.message.include?("/no/such/dir/trace.json")}"
 end
 
+puts "== html, roofline, and memory"
+rf = empty.roofline
+puts rf.keys.join(" ")
+puts rf[:available]
+puts rf[:measured_bandwidth_gb_s].nil?
+puts rf[:summary].keys.join(" ")
+puts rf[:operations].size
+mem = empty.memory
+puts mem[:allocs]
+puts mem[:frees]
+puts mem[:pool_hit_rate].nil?
+puts mem[:gc_count]
+puts mem[:gc_events].size
+puts mem[:alloc_sites].size
+puts mem[:timeline].size
+puts mem[:warnings].size
+h = empty.html
+puts h.start_with?("<!DOCTYPE html>")
+puts h.include?("GPU.profile Report")
+puts h.include?("Roofline Classification")
+puts h.include?("Memory, Buffer Pool &amp; GC Diagnostics")
+puts !h.include?("<script src") && !h.include?("<link ") && !h.include?("https://")
+begin
+  empty.write_html("/no/such/dir/report.html")
+  puts "nothing raised"
+rescue SystemCallError => e
+  puts "#{e.is_a?(SystemCallError)} #{e.message.include?("/no/such/dir/report.html")}"
+end
+
 puts "== counters"
 c = GPU.counters
 puts c.keys.join(" ")

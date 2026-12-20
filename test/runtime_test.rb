@@ -508,15 +508,56 @@ assert_true("and the outer one has ended too", GPU.profiling? == false)
 
 assert_raise_with("writing the trace where no file can be -> an error naming the path", StandardError,
                   "/no/such/dir/trace.json") { empty.write_trace("/no/such/dir/trace.json") }
+assert_raise_with("writing HTML where no file can be -> an error naming the path", StandardError,
+                  "/no/such/dir/report.html") { empty.write_html("/no/such/dir/report.html") }
+empty_rf = empty.roofline
+assert_true("#roofline is unavailable before GPU.measure_bandwidth runs",
+            empty_rf.is_a?(Hash) && empty_rf[:available] == false &&
+              empty_rf[:measured_bandwidth_gb_s].nil? &&
+              empty_rf[:summary] == { memory_bound: 0, launch_bound: 0, compute_bound: 0, unclassified: 0 } &&
+              empty_rf[:operations] == [],
+            empty_rf.inspect)
+empty_mem = empty.memory
+assert_true("#memory reports zero allocations and GCs for an empty block",
+            empty_mem.is_a?(Hash) && empty_mem[:allocs] == 0 && empty_mem[:frees] == 0 &&
+              empty_mem[:alloc_bytes] == 0 && empty_mem[:pool_hit_rate].nil? &&
+              empty_mem[:gc_count] == 0 && empty_mem[:gc_events] == [] &&
+              empty_mem[:alloc_sites] == [] && empty_mem[:timeline] == [] &&
+              empty_mem[:warnings] == [] && empty_mem[:peak_bytes] >= empty_mem[:start_bytes],
+            empty_mem.inspect)
+empty_html = empty.html
+assert_true("#html generates a self-contained single-file HTML report with no external resources",
+            empty_html.is_a?(String) &&
+              empty_html.start_with?("<!DOCTYPE html>") &&
+              empty_html.include?("GPU.profile Report") &&
+              empty_html.include?("CPU / Wait / GPU Timeline") &&
+              empty_html.include?("Per-Ruby-Line Cost Breakdown") &&
+              empty_html.include?("Roofline Classification") &&
+              empty_html.include?("Concrete GPU.fuse Suggestions") &&
+              empty_html.include?("Memory, Buffer Pool &amp; GC Diagnostics") &&
+              !empty_html.include?("<script src") && !empty_html.include?("<link ") &&
+              !empty_html.include?("https://"))
+html_json_marker = '<script id="profile-data" type="application/json">'
+html_json_start = empty_html.index(html_json_marker)
+html_json_end = html_json_start ? empty_html.index("</script>", html_json_start + html_json_marker.size) : nil
+empty_html_data = html_json_end ? MiniJSON.parse(empty_html[(html_json_start + html_json_marker.size)...html_json_end]) : nil
+assert_true("#html embeds valid JSON profile payload",
+            empty_html_data.is_a?(Hash) && empty_html_data["dispatches"] == [] &&
+              empty_html_data["memory"].is_a?(Array) && empty_html_data["memory"].size == 2,
+            empty_html_data.inspect)
 if Object.const_defined?(:File)
   # Next to this file, as the camera and image tests write theirs: Android
   # has /tmp only from 15 on, and only for the shell user.
   path = File.join(File.dirname(__FILE__), "write_trace_test.json")
+  hpath = File.join(File.dirname(__FILE__), "write_report_test.html")
   begin
     assert_true("#write_trace writes #trace to a file, and returns the path",
                 empty.write_trace(path) == path && File.read(path) == empty.trace)
+    assert_true("#write_html writes #html to a file, and returns the path",
+                empty.write_html(hpath) == hpath && File.read(hpath) == empty.html)
   ensure
     File.delete(path) rescue nil
+    File.delete(hpath) rescue nil
   end
 end
 
@@ -1543,6 +1584,107 @@ if Object.const_defined?(:GPURuntimeTest)
   assert_true("table counts distinct extra source lines accurately",
               f_prof.table.include?("inc") && !f_prof.table.include?("(+2)"))
 
+  # -- profiler #46: roofline classification & HTML report --
+  assert_true("before bandwidth measurement, roofline is unavailable and dispatch bottlenecks are nil",
+              f_prof.roofline[:available] == false &&
+                f_prof.dispatches.all? { |x| x[:bottleneck].nil? && x[:hint].nil? },
+              f_prof.roofline.inspect)
+  # After GPU.measure_bandwidth above, bw_prof has roofline classification enabled.
+  bw_rf = bw_prof.roofline
+  assert_true("after bandwidth measurement, roofline classifies dispatches with hints",
+              bw_rf[:available] == true &&
+                bw_rf[:measured_bandwidth_gb_s] == GPU.measured_bandwidth &&
+                (bw_rf[:summary][:memory_bound] + bw_rf[:summary][:launch_bound] +
+                  bw_rf[:summary][:compute_bound] + bw_rf[:summary][:unclassified]) == bw_prof.dispatches.size &&
+                bw_rf[:operations].size == 1 &&
+                bw_prof.table.include?("roofline classification"),
+              bw_rf.inspect)
+
+  if CLOCK == :gpu && GPU.measured_bandwidth && GPU.measured_bandwidth > 0.0
+    # Deterministic roofline classification across all three classes using synthetic timestamps.
+    # For a dispatch of `bytes` bytes taking `ns` ns, bw = bytes / ns (SI GB/s), ratio = bw / peak.
+    peak = GPU.measured_bandwidth
+    big_buf = B.floats(65536).write(Array.new(65536, 1.0))   # 256 KiB -> axpy(big, big) binds 2 distinct = 512 KiB
+    small_buf = B.floats(16).write(Array.new(16, 1.0))       # 64 B -> inc(small) binds 64 B
+    big_bytes = 524288.0
+    # Desired durations (ns):
+    #   d0 (big, memory_bound): ratio = 0.80 -> ns = big_bytes / (0.80 * peak)
+    #   d1 (big, compute_bound): ratio = 0.05 -> ns = max(100_000, big_bytes / (0.05 * peak))
+    #   d2 (small, launch_bound): 64 B, 50 us -> ratio tiny, bytes <= 64 KiB
+    ns_mem  = [1000, (big_bytes / (0.80 * peak)).to_i].max
+    ns_comp = [100000, (big_bytes / (0.05 * peak)).to_i].max
+    ns_lnch = 50000
+    # Keep total batch span well within host wait: scale period=1.0 ns/tick if small enough,
+    # otherwise note that host wait >= ~100 us + max_span = 2*window + 1ms, so cap ns_comp <= 500_000 ns
+    # if peak is very low (lavapipe), while ensuring ratio < 0.25 and > 20 us.
+    if ns_mem + ns_comp + ns_lnch > 800000
+      # Keep total under 800 us (< 1 ms tolerance in max_span = 2*window + 1ms).
+      # Re-calibrate using a larger peak if needed, or clamp ns_comp to 400_000 ns.
+      ns_mem = [1000, (big_bytes / (0.80 * peak)).to_i].max
+      ns_comp = [400000, [30000, (big_bytes / (0.10 * peak)).to_i].max].min
+    end
+    ts_vec = [1000, 1000 + ns_mem, 1000 + ns_mem + ns_comp, 1000 + ns_mem + ns_comp + ns_lnch]
+    T.profile_timestamps(ts_vec, 1.0, 64)
+    rf_prof = begin
+      GPU.profile do
+        T.axpy(big_buf, big_buf, 1.0, "mem_op")
+        T.axpy(big_buf, big_buf, 1.0, "comp_op")
+        T.inc(small_buf)
+        big_buf.read
+        small_buf.read
+      end
+    ensure
+      T.profile_timestamps(nil)
+    end
+    if rf_prof.waits[0][:gpu_us]
+      bns = rf_prof.dispatches.map { |d| d[:bottleneck] }
+      hints = rf_prof.dispatches.map { |d| d[:hint] }
+      assert_true("roofline classifies memory_bound, compute_bound, and launch_bound dispatches",
+                  bns == [:memory_bound, :compute_bound, :launch_bound] &&
+                    hints.all? { |h_| h_.is_a?(String) && !h_.empty? } &&
+                    rf_prof.roofline[:summary] == { memory_bound: 1, launch_bound: 1, compute_bound: 1, unclassified: 0 },
+                  [bns, rf_prof.roofline].inspect)
+    end
+    big_buf = small_buf = rf_prof = nil
+  end
+
+  # HTML report with fusion suggestions, special characters escaping, and embedded JSON validation.
+  esc_label = "op</script><b>&\"'"
+  html_prof = GPU.profile(bandwidth: true) do
+    hb1 = T.axpy(fsrc, fsrc, 2.0, esc_label)
+    hb2 = T.axpy(hb1, fsrc, 0.5, "half-plus")
+    T.inc(hb2)
+    hb2.read
+  end
+  rep_html = html_prof.html
+  assert_true("HTML report escapes special characters and </script> safely",
+              rep_html.include?("&lt;b&gt;&amp;&quot;&#39;") &&
+                !rep_html.include?("op</script>") &&
+                rep_html.include?("op<\\/script>") &&
+                rep_html.include?("Fusion Group #0") &&
+                rep_html.include?("runtime_test.rb:") &&
+                !rep_html.include?("<script src") && !rep_html.include?("<link ") &&
+                !rep_html.include?("https://"))
+  j_start = rep_html.index(html_json_marker)
+  j_end = j_start ? rep_html.index("</script>", j_start + html_json_marker.size) : nil
+  parsed_html_json = j_end ? MiniJSON.parse(rep_html[(j_start + html_json_marker.size)...j_end]) : nil
+  assert_true("HTML report embedded JSON parses cleanly and contains dispatches and memory timeline",
+              parsed_html_json.is_a?(Hash) &&
+                parsed_html_json["dispatches"].size == 3 &&
+                parsed_html_json["dispatches"][0]["label"] == 'op<\/script><b>&\"' + "'" &&
+                parsed_html_json["memory"].size >= 2,
+              parsed_html_json ? parsed_html_json["dispatches"].inspect : "parse failed")
+  if Object.const_defined?(:File)
+    hp = File.join(File.dirname(__FILE__), "rich_report_test.html")
+    begin
+      assert_true("#write_html saves the rich report identically to #html",
+                  html_prof.write_html(hp) == hp && File.read(hp) == rep_html)
+    ensure
+      File.delete(hp) rescue nil
+    end
+  end
+  html_prof = nil
+
   # -- memory and the GC --
   #
   # No test machine runs out of device memory the way a Raspberry Pi 5 does,
@@ -2040,6 +2182,78 @@ if Object.const_defined?(:GPURuntimeTest)
                        ArgumentError, "gpu_rt_buffer_create", "more bytes than a buffer can have") do
     B.typed(1, [4294967295, 641, 6700417])
   end
+
+  # -- profiler #46: memory allocation sites, pool hit rate, and GC pause diagnostics --
+  GPU.gc_threshold = 0
+  GPU.memory_limit = nil
+  empty_pool.call
+  mem_prof = GPU.profile do
+    ma = B.floats(n)                   # alloc site 1 (miss)
+    mb = B.floats(n / 2)               # alloc site 2 (miss)
+    ma = nil
+    GC.start                           # returns ma to pool (unless core_stress)
+    mc = B.floats(n)                   # alloc site 3 (pool hit unless core_stress)
+    T.inc(mc).read
+    mb = mc = nil
+  end
+  pm = mem_prof.memory
+  assert_true("GPU::Profile#memory tracks allocations, bytes, peak memory, and timeline",
+              pm[:allocs] >= 3 && pm[:alloc_bytes] >= 2 * per &&
+                pm[:peak_bytes] >= pm[:peak_live_bytes] &&
+                pm[:peak_bytes] >= pm[:start_bytes] + per &&
+                !pm[:pool_hit_rate].nil? &&
+                pm[:pool_hit_rate] >= 0.0 && pm[:pool_hit_rate] <= 1.0 &&
+                pm[:timeline].size >= 3 &&
+                pm[:timeline].all? { |ev_| ev_[:total_bytes] == ev_[:live_bytes] + ev_[:pool_bytes] },
+              pm.inspect)
+  assert_true("alloc_sites records Ruby file:line sorted descending by total_bytes",
+              pm[:alloc_sites].size >= 2 &&
+                pm[:alloc_sites].all? { |s| s[:source].is_a?(String) && s[:source].include?("runtime_test.rb:") } &&
+                (1...pm[:alloc_sites].size).all? { |i| pm[:alloc_sites][i - 1][:total_bytes] >= pm[:alloc_sites][i][:total_bytes] },
+              pm[:alloc_sites].inspect)
+  if !core_stress
+    assert_true("pool hits are recorded when a freed buffer is reused inside the profile",
+                pm[:pool_hits] >= 1 && pm[:pool_hit_rate] > 0.0, pm.inspect)
+  end
+  assert_true("#table includes memory & GC summary when buffers were allocated",
+              mem_prof.table.include?("memory & GC:"))
+  assert_true("#html includes peak memory contributors and allocation sites",
+              mem_prof.html.include?("Peak Memory Contributors") &&
+                mem_prof.html.include?("runtime_test.rb:"))
+  check_trace("trace with memory counter events is valid Chrome trace JSON", mem_prof)
+  mem_trace = MiniJSON.parse(mem_prof.trace)
+  assert_true("trace emits GPU Memory counter events (ph: C)",
+              mem_trace["traceEvents"].any? { |ev_| ev_["ph"] == "C" && ev_["name"] == "GPU Memory" })
+  mem_prof = nil
+
+  # Trigger runtime GC pauses inside GPU.profile (skipped count checks under GC_STRESS / non-lazy).
+  if lazy && !core_stress
+    settle.call
+    GPU.gc_threshold = 4 * per
+    gc_prof = GPU.profile do
+      20.times { T.inc(B.floats(n)) }
+      GPU.sync
+    end
+    GPU.gc_threshold = nil
+    gm = gc_prof.memory
+    assert_true("GPU::Profile#memory records runtime GC pause events and durations",
+                gm[:gc_count] >= 1 && gm[:gc_total_us] >= 0.0 && gm[:gc_max_us] >= 0.0 &&
+                  gm[:gc_events].size == gm[:gc_count] &&
+                  gm[:gc_events].all? { |g|
+                    (g[:reason] == :threshold || g[:reason] == :oom_retry) &&
+                      g[:start_us] >= 0.0 && g[:time_us] >= 0.0 && g[:bytes_before] > 0
+                  },
+                gm.inspect)
+    gc_slices = check_trace("trace with runtime GC pauses is valid Chrome trace JSON", gc_prof)
+    assert_true("trace includes GC slices that nest cleanly on the host track",
+                gc_slices && gc_slices.any? { |s| s["cat"] == "gc" } && slices_nest?(gc_slices))
+    assert_true("HTML report renders Runtime GC Pause Events table",
+                gc_prof.html.include?("Runtime GC Pause Events"))
+    gc_prof = nil
+  end
+  GPU.gc_threshold = nil
+  GPU.memory_limit = nil
+  GPU.pool_limit = nil
 else
   puts
   puts "SKIP the C API tests: this mruby was built without test/capi (see the top of this file)"

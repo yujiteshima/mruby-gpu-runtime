@@ -239,10 +239,18 @@ static long memory_collect(int retry, VkDeviceSize step) {
     /* The round starts before the GC, so that the buffers it frees enter the
      * pool in the new round. A GC that did not run is not counted, and gives
      * the round back: nothing entered the pool in it. */
+    const uint64_t bytes_before = (uint64_t)g_ctx.mem_bytes;
+    const uint32_t bufs_before = g_ctx.mem_buffers;
+    const uint64_t t0 = gpu_profiling ? gpu_profile_now() : 0;
     gpu_pool_next_round(&g_ctx.pool);
     if (g_collect()) {
+      const uint64_t t1 = gpu_profiling ? gpu_profile_now() : 0;
       g_ctx.gc_runs++;
       if (retry) g_ctx.gc_retries++;
+      if (gpu_profiling) {
+        gpu_profile_core_gc(retry, t0, t1, bytes_before, (uint64_t)g_ctx.mem_bytes,
+                            (uint64_t)g_ctx.graveyard_bytes, bufs_before, g_ctx.mem_buffers);
+      }
     } else {
       g_ctx.pool.round--;
     }
@@ -463,12 +471,20 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
       g_ctx.mem_bytes += item.allocated;
       g_ctx.mem_buffers++;
       gpu_pool_trim(&g_ctx.pool, GPU_POOL_TRIM_PER_CREATE);
+      if (gpu_profiling) {
+        gpu_profile_core_alloc((uint64_t)size, (uint64_t)item.allocated, 1,
+                               (uint64_t)g_ctx.mem_bytes, (uint64_t)g_ctx.pool.bytes);
+      }
       return buf;
     }
     const char *call;
     VkResult r = buffer_allocate(buf, vk_usage, &call);
     if (r == VK_SUCCESS) {
       gpu_pool_trim(&g_ctx.pool, GPU_POOL_TRIM_PER_CREATE);
+      if (gpu_profiling) {
+        gpu_profile_core_alloc((uint64_t)size, (uint64_t)buf->allocated, 0,
+                               (uint64_t)g_ctx.mem_bytes, (uint64_t)g_ctx.pool.bytes);
+      }
       return buf;
     }
     free(buf);
@@ -569,12 +585,18 @@ void gpu_buffer_free_now(GpuBuffer *buf, int reuse) {
     .bytes = buf->bytes, .allocated = buf->allocated, .usage = buf->vk_usage
   };
   if (buf->stress_freed) reuse = 0;   /* see "Memory and the GC" */
-  if (!reuse || !gpu_pool_put(&g_ctx.pool, &item)) gpu_pool_item_destroy(g_ctx.device, &item);
+  int put_in_pool = reuse && gpu_pool_put(&g_ctx.pool, &item);
+  if (!put_in_pool) gpu_pool_item_destroy(g_ctx.device, &item);
+  const uint64_t freed_alloc = (uint64_t)buf->allocated;
   g_ctx.mem_bytes -= buf->allocated;
   g_ctx.mem_buffers--;
   /* Whatever freed it, the runtime's GC or mruby's own: the early GC counts
    * from the least the buffers have held. */
   if (g_ctx.mem_bytes < g_ctx.mem_gc_base) g_ctx.mem_gc_base = g_ctx.mem_bytes;
+  if (gpu_profiling) {
+    gpu_profile_core_free(freed_alloc, put_in_pool,
+                          (uint64_t)g_ctx.mem_bytes, (uint64_t)g_ctx.pool.bytes);
+  }
   buffer_struct_free(buf);
 }
 

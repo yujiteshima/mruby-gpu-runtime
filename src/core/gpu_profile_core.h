@@ -81,11 +81,13 @@ double      gpu_core_profile_measured_bandwidth(const gpu_core_profile *profile)
  * Return NULL on OOM (with GPU_CORE_OUT_OF_MEMORY recorded). */
 const char *gpu_core_profile_table(gpu_core_profile *profile);
 const char *gpu_core_profile_trace(gpu_core_profile *profile);
+const char *gpu_core_profile_html(gpu_core_profile *profile);
 const char *gpu_core_profile_inspect(gpu_core_profile *profile);
 
-/* Write Chrome trace JSON to `path`. Returns 0 on success, -1 on failure
- * (GPU_CORE_IO with errno, or GPU_CORE_OUT_OF_MEMORY). */
+/* Write Chrome trace JSON or standalone HTML report to `path`. Returns 0 on
+ * success, -1 on failure (GPU_CORE_IO with errno, or GPU_CORE_OUT_OF_MEMORY). */
 long gpu_core_profile_write_trace(gpu_core_profile *profile, const char *path);
+long gpu_core_profile_write_html(gpu_core_profile *profile, const char *path);
 
 /* Dispatches */
 long        gpu_core_profile_dispatch_count(const gpu_core_profile *profile);
@@ -100,6 +102,72 @@ long        gpu_core_profile_dispatch_has_bandwidth(const gpu_core_profile *prof
 double      gpu_core_profile_dispatch_bandwidth_gb_s(const gpu_core_profile *profile, long index);
 long        gpu_core_profile_dispatch_has_bandwidth_ratio(const gpu_core_profile *profile, long index);
 double      gpu_core_profile_dispatch_bandwidth_ratio(const gpu_core_profile *profile, long index);
+const char *gpu_core_profile_dispatch_bottleneck(const gpu_core_profile *profile, long index);
+const char *gpu_core_profile_dispatch_hint(const gpu_core_profile *profile, long index);
+
+/* Roofline classification summary and per-operation breakdown.
+ * `kind`: 0 = unclassified, 1 = memory_bound, 2 = launch_bound, 3 = compute_bound. */
+long        gpu_core_profile_roofline_available(const gpu_core_profile *profile);
+long        gpu_core_profile_roofline_bw_clock_gpu(const gpu_core_profile *profile);
+long        gpu_core_profile_roofline_count(const gpu_core_profile *profile, long kind);
+long        gpu_core_profile_roofline_op_count(const gpu_core_profile *profile);
+const char *gpu_core_profile_roofline_op_label(const gpu_core_profile *profile, long index);
+long        gpu_core_profile_roofline_op_calls(const gpu_core_profile *profile, long index);
+double      gpu_core_profile_roofline_op_time_us(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_roofline_op_bytes(const gpu_core_profile *profile, long index);
+long        gpu_core_profile_roofline_op_has_bw(const gpu_core_profile *profile, long index);
+double      gpu_core_profile_roofline_op_bw_gb_s(const gpu_core_profile *profile, long index);
+long        gpu_core_profile_roofline_op_has_ratio(const gpu_core_profile *profile, long index);
+double      gpu_core_profile_roofline_op_ratio(const gpu_core_profile *profile, long index);
+const char *gpu_core_profile_roofline_op_bottleneck(const gpu_core_profile *profile, long index);
+const char *gpu_core_profile_roofline_op_hint(const gpu_core_profile *profile, long index);
+
+/* Memory, buffer pool, and GC spike diagnostics */
+int64_t     gpu_core_profile_mem_start_bytes(const gpu_core_profile *profile);
+int64_t     gpu_core_profile_mem_end_bytes(const gpu_core_profile *profile);
+int64_t     gpu_core_profile_mem_start_live_bytes(const gpu_core_profile *profile);
+int64_t     gpu_core_profile_mem_end_live_bytes(const gpu_core_profile *profile);
+int64_t     gpu_core_profile_mem_peak_bytes(const gpu_core_profile *profile);
+int64_t     gpu_core_profile_mem_peak_live_bytes(const gpu_core_profile *profile);
+long        gpu_core_profile_mem_allocs(const gpu_core_profile *profile);
+long        gpu_core_profile_mem_frees(const gpu_core_profile *profile);
+int64_t     gpu_core_profile_mem_alloc_bytes(const gpu_core_profile *profile);
+long        gpu_core_profile_mem_pool_hits(const gpu_core_profile *profile);
+long        gpu_core_profile_mem_pool_misses(const gpu_core_profile *profile);
+long        gpu_core_profile_mem_has_pool_hit_rate(const gpu_core_profile *profile);
+double      gpu_core_profile_mem_pool_hit_rate(const gpu_core_profile *profile);
+
+long        gpu_core_profile_gc_count(const gpu_core_profile *profile);
+double      gpu_core_profile_gc_total_us(const gpu_core_profile *profile);
+double      gpu_core_profile_gc_max_us(const gpu_core_profile *profile);
+const char *gpu_core_profile_gc_reason(const gpu_core_profile *profile, long index);
+double      gpu_core_profile_gc_start_us(const gpu_core_profile *profile, long index);
+double      gpu_core_profile_gc_time_us(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_gc_bytes_before(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_gc_bytes_after(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_gc_bytes_freed(const gpu_core_profile *profile, long index);
+long        gpu_core_profile_gc_buffers_freed(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_gc_graveyard_bytes(const gpu_core_profile *profile, long index);
+
+long        gpu_core_profile_alloc_site_count(const gpu_core_profile *profile);
+const char *gpu_core_profile_alloc_site_source(const gpu_core_profile *profile, long index);
+long        gpu_core_profile_alloc_site_allocs(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_alloc_site_total_bytes(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_alloc_site_max_bytes(const gpu_core_profile *profile, long index);
+long        gpu_core_profile_alloc_site_pool_hits(const gpu_core_profile *profile, long index);
+long        gpu_core_profile_alloc_site_pool_misses(const gpu_core_profile *profile, long index);
+
+long        gpu_core_profile_mem_event_count(const gpu_core_profile *profile);
+double      gpu_core_profile_mem_event_time_us(const gpu_core_profile *profile, long index);
+const char *gpu_core_profile_mem_event_kind(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_mem_event_bytes(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_mem_event_live_bytes(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_mem_event_pool_bytes(const gpu_core_profile *profile, long index);
+int64_t     gpu_core_profile_mem_event_total_bytes(const gpu_core_profile *profile, long index);
+const char *gpu_core_profile_mem_event_source(const gpu_core_profile *profile, long index);
+
+long        gpu_core_profile_mem_warning_count(const gpu_core_profile *profile);
+const char *gpu_core_profile_mem_warning(const gpu_core_profile *profile, long index);
 
 /* Fusion suggestions */
 long        gpu_core_profile_fusion_count(const gpu_core_profile *profile);

@@ -428,4 +428,15 @@ extern int gpu_profiling;                       /* a profile runs; set by the pr
 /* The host clock the profiler uses, in nanoseconds (CLOCK_MONOTONIC). */
 uint64_t gpu_profile_now(void);
 
+/* Memory and GC diagnostic hooks implemented in gpu_profile_core.c.
+ * Called by gpu_buffer.c only while gpu_profiling is set. */
+void gpu_profile_core_alloc(uint64_t size, uint64_t allocated, int from_pool,
+                            uint64_t live_bytes, uint64_t pool_bytes);
+void gpu_profile_core_free(uint64_t allocated, int to_pool,
+                           uint64_t live_bytes, uint64_t pool_bytes);
+void gpu_profile_core_gc(int retry, uint64_t start_ns, uint64_t end_ns,
+                         uint64_t bytes_before, uint64_t bytes_after,
+                         uint64_t graveyard_bytes,
+                         uint32_t buffers_before, uint32_t buffers_after);
+
 #endif
