@@ -659,23 +659,25 @@ module GPU
     end
 
     def self.from_json(str)
-      unless str.is_a?(String)
+      if str.is_a?(String)
+        raise ArgumentError, "GPU::Profile.from_json: string contains null byte" if str.include?("\0")
+        h = GPU::Native.gpu_core_profile_from_json(str, str.bytesize)
+        GPU.raise_last if h == nil
+        Profile.wrap(h)
+      else
         raise TypeError, "GPU::Profile.from_json expects a String, got #{str.class}"
       end
-      raise ArgumentError, "GPU::Profile.from_json: string contains null byte" if str.include?("\0")
-      h = GPU::Native.gpu_core_profile_from_json(str, str.bytesize)
-      GPU.raise_last if h == nil
-      Profile.wrap(h)
     end
 
     def self.load_json(path)
-      unless path.is_a?(String)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        h = GPU::Native.gpu_core_profile_load_json(path)
+        GPU.raise_last if h == nil
+        Profile.wrap(h)
+      else
         raise TypeError, "GPU::Profile.load_json expects a String, got #{path.class}"
       end
-      raise ArgumentError, "string contains null byte" if path.include?("\0")
-      h = GPU::Native.gpu_core_profile_load_json(path)
-      GPU.raise_last if h == nil
-      Profile.wrap(h)
     end
 
     def self.diff_metric_hash(dh, m)
@@ -1027,12 +1029,13 @@ module GPU
     end
 
     def write_trace(path)
-      unless path.is_a?(String)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        GPU.raise_last if GPU::Native.gpu_core_profile_write_trace(@handle, path) != 0
+        path
+      else
         raise TypeError, "GPU::Profile#write_trace expects a String, got #{path.class}"
       end
-      raise ArgumentError, "string contains null byte" if path.include?("\0")
-      GPU.raise_last if GPU::Native.gpu_core_profile_write_trace(@handle, path) != 0
-      path
     end
 
     def html
@@ -1042,12 +1045,13 @@ module GPU
     end
 
     def write_html(path)
-      unless path.is_a?(String)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        GPU.raise_last if GPU::Native.gpu_core_profile_write_html(@handle, path) != 0
+        path
+      else
         raise TypeError, "GPU::Profile#write_html expects a String, got #{path.class}"
       end
-      raise ArgumentError, "string contains null byte" if path.include?("\0")
-      GPU.raise_last if GPU::Native.gpu_core_profile_write_html(@handle, path) != 0
-      path
     end
 
     def to_json
@@ -1057,12 +1061,13 @@ module GPU
     end
 
     def write_json(path)
-      unless path.is_a?(String)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        GPU.raise_last if GPU::Native.gpu_core_profile_write_json(@handle, path) != 0
+        path
+      else
         raise TypeError, "GPU::Profile#write_json expects a String, got #{path.class}"
       end
-      raise ArgumentError, "string contains null byte" if path.include?("\0")
-      GPU.raise_last if GPU::Native.gpu_core_profile_write_json(@handle, path) != 0
-      path
     end
 
     def roofline
