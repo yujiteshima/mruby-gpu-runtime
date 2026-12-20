@@ -1,0 +1,97 @@
+# Changelog
+
+All notable changes to `mruby-gpu-runtime` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+While the version is `0.x`, the C API (`include/gpu_runtime.h` and
+`src/core/gpu_core.h`) may change between releases.
+
+The annotated tag `v0.1.0` already exists on commit `6cb106b` (tagged
+2026-12-02). `mrbgem.rake` and `spin.toml` remain at `0.1.0` on `main`; changes
+merged after `v0.1.0` are collected under `[Unreleased]` as a candidate for
+`0.2.0` once the maintainer reviews and tags a release.
+
+## [Unreleased]
+
+Changes merged to `main` after tag `v0.1.0` (`6cb106b`), candidate for `0.2.0`.
+
+### Added
+
+- Shader build helper and CI checks verifying that committed SPIR-V headers
+  match their GLSL sources with glslang 16.6.0, plus using `__FILE_NAME__` in
+  `gpu_rt_require` so full source paths are not embedded in binaries (#23).
+- Initial profiler `GPU.profile { ... }`: per-dispatch GPU time via timestamp
+  queries (with CPU-side fallback), wait reasons, host transfers, `#table`,
+  `#trace`, and `#write_trace` for Perfetto / `chrome://tracing` (#22).
+- GC-aware device memory management: automatic early full GC when buffer bytes
+  grow past a threshold, GC-and-retry on allocation failure, `GPU.gc_threshold=`,
+  `GPU.memory_limit=`, the `:memory` wait reason, and `GPU.memory` counters (#25).
+- Bounded buffer pool reusing freed device buffers of matching size and usage,
+  `GPU.pool_limit=`, and pool counters (`:pool_bytes`, `:pool_buffers`,
+  `:pool_limit`, `:pool_hits`, `:pool_misses`) in `GPU.memory` (#29).
+- Design document [`docs/spinel.md`](docs/spinel.md) for the Spinel form: a
+  plain C core, two bindings (mruby and Spinel), and shared Ruby (#30).
+- Spinel package (`spin.toml`, `gpu_runtime.rb`) over the C core, with
+  `test/spinel/` run via `spin test` in CI and a second pass under
+  `GPU_CORE_GC_STRESS=1` (#32).
+- Exported `gpu_mrb_raise_last` and `gpu_mrb_collect_for` in
+  `include/gpu_runtime.h` for other gems' mruby bindings built over a C core
+  (#34).
+- `maxStorageBufferRange` enforcement when creating storage buffers (in the
+  core, covering both bindings) and `GPU.info[:max_storage_buffer_size]` (#37).
+- Full profiler features: Ruby `file:line` source locations on dispatches,
+  consecutive element-wise `#fusion_suggestions`, `GPU.benchmark`,
+  `GPU.measure_bandwidth` / `GPU.measured_bandwidth`, per-dispatch `:bytes`,
+  `:bandwidth_gb_s`, and `:bandwidth_ratio`, and `GPU.counters` for inspecting
+  `VK_KHR_performance_query` availability (#42).
+
+### Changed
+
+- Split the Vulkan runtime into a plain C core (`src/core/`,
+  `src/core/gpu_core.h`) with no mruby headers and errors returned as values,
+  under the mruby binding in `src/`; CI builds the core alone with gcc and clang
+  under `-Wall -Werror` (#31).
+- Trace test writes its temporary trace file next to the test instead of `/tmp`
+  for portability (#39).
+
+### Fixed
+
+- Profiler test now counts a batch without GPU time as a failure, and
+  `README.md` notes KosmicKrisp's timestamp behavior where the end timestamp
+  lands nearly `2^64` ticks after the start (#38).
+- Range-check `ticks_ns` before converting `double` to `uint64_t` in the
+  profiler (#41).
+
+## [0.1.0] - 2026-12-02
+
+Tagged as `v0.1.0` on commit `6cb106b` (committed 2026-11-23, tagged
+2026-12-02). Verified on Raspberry Pi 5 (V3D, Mesa V3DV) and Mesa lavapipe in
+CI.
+
+### Added
+
+- Vulkan compute core extracted from `mruby-gpu-narray` (#14).
+- GitHub Actions CI on Mesa lavapipe, structured as a reusable template in
+  [`docs/ci-template.md`](docs/ci-template.md) (#15).
+- Public C API (`include/gpu_runtime.h`, API version 0.1) with opaque handles
+  (`gpu_rt_context`, `gpu_rt_buffer`, `gpu_rt_pipeline`), `gpu_rt_*` functions,
+  and `gpu_rt_require`, tested by `test/capi` (#16).
+- Buffer dtype (`float32`, `uint8`, `uint16`, `int32`) and shape metadata up
+  to `GPU_RT_MAX_DIMS` (4) (#18).
+- Device selection (`GPU.devices`, `GPU.device=`, `MRUBY_GPU_DEVICE`) and
+  feature reporting in `GPU.info[:features]` (`:storage_8bit`,
+  `:timestamp_query`, `:subgroups`, `:memory_budget`) (#19).
+- Unified `GPU::Error` exception hierarchy (`GPU::DeviceError`,
+  `GPU::OutOfMemoryError`, `GPU::UnsupportedError`, `GPU::CompileError`) and
+  `GPU::ShapeError` under `ArgumentError` (#20).
+- Pipeline creation from SPIR-V and layout descriptions (storage buffers,
+  uniform buffers, push constants), pipeline caching, and batch push-constant
+  limits for Mesa V3DV (#21).
+
+### Removed
+
+- Removed `gpu_runtime_legacy.h`, moving internal declarations into
+  `src/gpu_internal.h` (#17).
+
+[Unreleased]: https://github.com/yujiteshima/mruby-gpu-runtime/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/yujiteshima/mruby-gpu-runtime/releases/tag/v0.1.0
