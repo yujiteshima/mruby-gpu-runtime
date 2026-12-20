@@ -1,0 +1,19 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf  { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    float scale;
+} pc;
+
+// dst[i] = src[i] * scale: two storage buffers and 8 bytes of push constants.
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < pc.n) {
+        dst[idx] = src[idx] * pc.scale;
+    }
+}

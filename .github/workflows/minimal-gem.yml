@@ -1,0 +1,157 @@
+# CI for the minimal sample GPU gem under examples/minimal_gem/.
+# Kept separate from ci.yml so it can evolve independently with zero conflicts.
+name: Minimal sample gem
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GLSLANG_VERSION: '16.6.0'
+  GLSLANG_SHA256: 2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce
+  SPIRV_TARGET_ENV: vulkan1.1
+
+jobs:
+  spirv:
+    name: Check sample gem SPIR-V
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install spirv-val
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends spirv-tools make ruby
+          spirv-val --version
+
+      - name: Install glslang ${{ env.GLSLANG_VERSION }}
+        run: |
+          tarball="glslang-$GLSLANG_VERSION-linux-x86_64-release.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG_VERSION/$tarball"
+          echo "$GLSLANG_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/glslang"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/glslang"
+          version=$("$RUNNER_TEMP/glslang/bin/glslangValidator" --version | head -1)
+          echo "$version"
+          case "$version" in
+            *":$GLSLANG_VERSION") ;;
+            *) echo "::error::$tarball reports '$version', not $GLSLANG_VERSION"; exit 1 ;;
+          esac
+          echo "$RUNNER_TEMP/glslang/bin" >> "$GITHUB_PATH"
+
+      - name: Regenerate and compare sample gem SPIR-V
+        shell: bash
+        run: |
+          rm -f examples/minimal_gem/src/shader/*_spv.h
+          make -C examples/minimal_gem/shader
+          changes=$(git status --porcelain --untracked-files=all)
+          if [ -n "$changes" ]; then
+            git --no-pager diff --stat
+            echo "::error::examples/minimal_gem/src/shader/*_spv.h does not match shader/scale.comp (glslang $GLSLANG_VERSION)"
+            exit 1
+          fi
+          echo "make -C examples/minimal_gem/shader, with glslang $GLSLANG_VERSION, matches committed headers" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run spirv-val
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/spirv"
+          count=0
+          failed=0
+          for file in examples/minimal_gem/src/shader/*_spv.h; do
+            module="$RUNNER_TEMP/spirv/$count.spv"
+            ruby -e 'STDOUT.binmode; STDOUT.write(ARGF.read.scan(/0x\h{8}/).map(&:hex).pack("V*"))' "$file" > "$module"
+            if [ ! -s "$module" ]; then
+              echo "::error file=$file::$file has no 0x........ words"
+              exit 1
+            fi
+            count=$((count + 1))
+            if spirv-val --target-env "$SPIRV_TARGET_ENV" "$module"; then
+              echo "valid: $file ($(wc -c < "$module" | tr -d ' ') bytes)"
+            else
+              echo "::error file=$file::spirv-val rejected $file"
+              failed=$((failed + 1))
+            fi
+          done
+          echo "Sample gem spirv-val ($SPIRV_TARGET_ENV): $count modules, $failed rejected" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
+
+  test:
+    name: minimal-gem (mruby ${{ matrix.mruby }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        mruby: ['3.4.0', '4.0.0']
+    env:
+      MRUBY_VERSION: ${{ matrix.mruby }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain and Mesa lavapipe
+        run: |
+          # Deliberately omits glslang-tools: building the sample gem needs no shader compiler.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison ruby rake \
+            mesa-vulkan-drivers libvulkan-dev vulkan-tools
+          echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> "$GITHUB_ENV"
+
+      - name: Show the Vulkan device
+        run: vulkaninfo --summary | grep -E 'deviceName|driverName|apiVersion'
+
+      - name: Build mruby ${{ matrix.mruby }} with runtime and sample gem
+        run: |
+          git clone --quiet --depth 1 --branch "$MRUBY_VERSION" https://github.com/mruby/mruby.git "$RUNNER_TEMP/mruby"
+          cat > "$RUNNER_TEMP/build_config.rb" <<EOF
+          MRuby::Build.new do |conf|
+            toolchain :gcc
+            conf.gembox 'default'
+            conf.gem '$GITHUB_WORKSPACE'
+            conf.gem '$GITHUB_WORKSPACE/examples/minimal_gem'
+          end
+          EOF
+          cat "$RUNNER_TEMP/build_config.rb"
+          cd "$RUNNER_TEMP/mruby"
+          MRUBY_CONFIG="$RUNNER_TEMP/build_config.rb" rake -j"$(nproc)"
+          if [ -e "build/repos/host/mruby-gpu-runtime" ]; then
+            echo "::error::mruby fetched its own copy of mruby-gpu-runtime instead of testing this checkout"
+            exit 1
+          fi
+
+      - name: Test sample gem
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/mruby/build/host/bin/mruby" examples/minimal_gem/test/scale_test.rb | tee "$RUNNER_TEMP/test.log"
+          echo "minimal-gem, mruby $MRUBY_VERSION, $RUNNER_ARCH: $(grep -E '^[0-9]+ tests, ' "$RUNNER_TEMP/test.log" | tail -1)" >> "$GITHUB_STEP_SUMMARY"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test.log"
+          if grep -q '^SKIP' "$RUNNER_TEMP/test.log"; then
+            echo "::error::scale_test.rb skipped tests"
+            exit 1
+          fi
+
+      - name: Test sample gem with GPU_CORE_GC_STRESS=1
+        shell: bash
+        env:
+          GPU_CORE_GC_STRESS: '1'
+        run: |
+          "$RUNNER_TEMP/mruby/build/host/bin/mruby" examples/minimal_gem/test/scale_test.rb | tee "$RUNNER_TEMP/test-stress.log"
+          echo "minimal-gem with GPU_CORE_GC_STRESS=1, mruby $MRUBY_VERSION, $RUNNER_ARCH: $(grep -E '^[0-9]+ tests, ' "$RUNNER_TEMP/test-stress.log" | tail -1)" >> "$GITHUB_STEP_SUMMARY"
+          grep -qx 'ALL TESTS PASSED' "$RUNNER_TEMP/test-stress.log"
+          if grep -q '^SKIP' "$RUNNER_TEMP/test-stress.log"; then
+            echo "::error::scale_test.rb skipped tests under GPU_CORE_GC_STRESS=1"
+            exit 1
+          fi
