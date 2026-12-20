@@ -1726,25 +1726,23 @@ if Object.const_defined?(:GPURuntimeTest)
   if CLOCK == :gpu && GPU.measured_bandwidth && GPU.measured_bandwidth > 0.0
     # Deterministic roofline classification across all three classes using synthetic timestamps.
     # For a dispatch of `bytes` bytes taking `ns` ns, bw = bytes / ns (SI GB/s), ratio = bw / peak.
+    # Use 9216 floats (36 KiB -> axpy(big, big) binds 2 distinct = 72 KiB > 64 KiB launch threshold)
+    # so even on slow software runners (peak ~1 GB/s) the synthetic batch span stays under 1 ms.
     peak = GPU.measured_bandwidth
-    big_buf = B.floats(65536).write(Array.new(65536, 1.0))   # 256 KiB -> axpy(big, big) binds 2 distinct = 512 KiB
+    big_buf = B.floats(9216).write(Array.new(9216, 1.0))      # 36 KiB -> 72 KiB total > 64 KiB
     small_buf = B.floats(16).write(Array.new(16, 1.0))       # 64 B -> inc(small) binds 64 B
-    big_bytes = 524288.0
+    big_bytes = 73728.0
     # Desired durations (ns):
     #   d0 (big, memory_bound): ratio = 0.80 -> ns = big_bytes / (0.80 * peak)
-    #   d1 (big, compute_bound): ratio = 0.05 -> ns = max(100_000, big_bytes / (0.05 * peak))
+    #   d1 (big, compute_bound): ratio = 0.20 -> ns = max(30_000, big_bytes / (0.20 * peak))
     #   d2 (small, launch_bound): 64 B, 50 us -> ratio tiny, bytes <= 64 KiB
-    ns_mem  = [1000, (big_bytes / (0.80 * peak)).to_i].max
-    ns_comp = [100000, (big_bytes / (0.05 * peak)).to_i].max
+    ns_mem  = [50, (big_bytes / (0.80 * peak)).to_i].max
+    ns_comp = [30000, (big_bytes / (0.20 * peak)).to_i].max
     ns_lnch = 50000
-    # Keep total batch span well within host wait: scale period=1.0 ns/tick if small enough,
-    # otherwise note that host wait >= ~100 us + max_span = 2*window + 1ms, so cap ns_comp <= 500_000 ns
-    # if peak is very low (lavapipe), while ensuring ratio < 0.25 and > 20 us.
-    if ns_mem + ns_comp + ns_lnch > 800000
-      # Keep total under 800 us (< 1 ms tolerance in max_span = 2*window + 1ms).
-      # Re-calibrate using a larger peak if needed, or clamp ns_comp to 400_000 ns.
-      ns_mem = [1000, (big_bytes / (0.80 * peak)).to_i].max
-      ns_comp = [400000, [30000, (big_bytes / (0.10 * peak)).to_i].max].min
+    if ns_mem + ns_comp + ns_lnch > 850000
+      # Keep total under 850 us (< 1 ms base margin in max_span = 2*window + 1ms) while keeping
+      # ratio = 0.30 < 0.50 (:compute_bound).
+      ns_comp = [30000, (big_bytes / (0.30 * peak)).to_i].max
     end
     ts_vec = [1000, 1000 + ns_mem, 1000 + ns_mem + ns_comp, 1000 + ns_mem + ns_comp + ns_lnch]
     T.profile_timestamps(ts_vec, 1.0, 64)
