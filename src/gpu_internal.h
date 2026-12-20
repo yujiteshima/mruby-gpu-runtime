@@ -13,8 +13,8 @@
 
 #include "gpu_runtime.h"
 #include "gpu_core.h"
-/* The context and the batch, for the profiler (gpu_profile.c) until it has
- * an interface of its own. */
+#include "gpu_profile_core.h"
+/* The context (g_ctx) for gpu_rt_context_get. */
 #include "gpu_core_internal.h"
 #include <mruby/data.h>
 

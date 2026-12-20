@@ -1,0 +1,82 @@
+== profiling basics
+false
+ArgumentError: GPU.profile needs a block: GPU.profile { ... }
+true
+true
+true
+false
+0
+0
+0
+0
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+== Profile.new refused
+NoMethodError
+== exceptions, break, and nesting
+RuntimeError: boom
+false
+GPU::DeviceError: lost
+false
+7
+false
+true
+false
+ArgumentError: GPU.profile(timestamps: false) inside a GPU.profile(timestamps: true) block: a profile inside another uses the outer one's kind of time
+false
+ArgumentError: GPU.profile(timestamps: true) inside a GPU.profile(timestamps: false) block: a profile inside another uses the outer one's kind of time
+false
+== write_trace errors
+true true
+== counters
+supported extension sampling reason count counters
+VK_KHR_performance_query
+false
+true
+true
+true
+== measure_bandwidth
+ArgumentError: GPU.measure_bandwidth: bytes must be positive
+ArgumentError: GPU.measure_bandwidth: iterations must be at least 1
+TypeError: GPU.measure_bandwidth: bytes must be an Integer, got String
+TypeError: GPU.measure_bandwidth: iterations must be an Integer, got String
+ArgumentError: GPU.measure_bandwidth cannot run inside a GPU.profile block
+bytes transferred_bytes iterations time_us bandwidth_gb_s clock
+true
+true
+true
+true
+true
+true
+true
+== benchmark
+ArgumentError: GPU.benchmark needs a block: GPU.benchmark { ... }
+ArgumentError: GPU.benchmark: n must be at least 1
+ArgumentError: GPU.benchmark: warmup must not be negative
+TypeError: GPU.benchmark: n must be an Integer, got String
+TypeError: GPU.benchmark: warmup must be an Integer, got String
+ArgumentError: GPU.benchmark cannot run inside a GPU.profile block
+true
+n warmup device clock cpu gpu
+3
+1
+true
+true
+true
+3
+3
+true
+true
+true
+true
+RuntimeError: bench-boom
+false

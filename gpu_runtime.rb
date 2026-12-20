@@ -155,6 +155,111 @@ module GPU
     ffi_func :gpu_core_set_gc_threshold, [:int64], :void
     ffi_func :gpu_core_set_memory_limit, [:int64], :void
     ffi_func :gpu_core_set_pool_limit,   [:int64], :void
+
+    # Profiler (src/core/gpu_profile_core.h)
+    ffi_func :gpu_core_profiling,               [], :long
+    ffi_func :gpu_core_profile_depth,           [], :long
+    ffi_func :gpu_core_profile_open,            [:long, :long], :long
+    ffi_func :gpu_core_profile_finish_block,    [], :long
+    ffi_func :gpu_core_profile_close,           [:long], :ptr
+    ffi_func :gpu_core_profile_release,         [:ptr], :void
+
+    ffi_func :gpu_core_profile_device,             [:ptr], :str
+    ffi_func :gpu_core_profile_clock_gpu,          [:ptr], :long
+    ffi_func :gpu_core_profile_time_us,            [:ptr], :double
+    ffi_func :gpu_core_profile_has_bandwidth,      [:ptr], :long
+    ffi_func :gpu_core_profile_measured_bandwidth, [:ptr], :double
+    ffi_func :gpu_core_profile_table,              [:ptr], :str
+    ffi_func :gpu_core_profile_trace,              [:ptr], :str
+    ffi_func :gpu_core_profile_inspect,            [:ptr], :str
+    ffi_func :gpu_core_profile_write_trace,        [:ptr, :str], :long
+
+    ffi_func :gpu_core_profile_dispatch_count,               [:ptr], :long
+    ffi_func :gpu_core_profile_dispatch_label,               [:ptr, :long], :str
+    ffi_func :gpu_core_profile_dispatch_source,              [:ptr, :long], :str
+    ffi_func :gpu_core_profile_dispatch_batch,               [:ptr, :long], :long
+    ffi_func :gpu_core_profile_dispatch_time_us,             [:ptr, :long], :double
+    ffi_func :gpu_core_profile_dispatch_clock_gpu,           [:ptr, :long], :long
+    ffi_func :gpu_core_profile_dispatch_group,               [:ptr, :long, :long], :long
+    ffi_func :gpu_core_profile_dispatch_bytes,               [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_dispatch_has_bandwidth,       [:ptr, :long], :long
+    ffi_func :gpu_core_profile_dispatch_bandwidth_gb_s,      [:ptr, :long], :double
+    ffi_func :gpu_core_profile_dispatch_has_bandwidth_ratio, [:ptr, :long], :long
+    ffi_func :gpu_core_profile_dispatch_bandwidth_ratio,     [:ptr, :long], :double
+
+    ffi_func :gpu_core_profile_fusion_count,    [:ptr], :long
+    ffi_func :gpu_core_profile_fusion_start,    [:ptr, :long], :long
+    ffi_func :gpu_core_profile_fusion_len,      [:ptr, :long], :long
+    ffi_func :gpu_core_profile_fusion_batch,    [:ptr, :long], :long
+    ffi_func :gpu_core_profile_fusion_elements, [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_fusion_bytes,    [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_fusion_time_us,  [:ptr, :long], :double
+    ffi_func :gpu_core_profile_fusion_source,   [:ptr, :long], :str
+
+    ffi_func :gpu_core_profile_wait_count,      [:ptr], :long
+    ffi_func :gpu_core_profile_wait_reason,     [:ptr, :long], :str
+    ffi_func :gpu_core_profile_wait_dispatches, [:ptr, :long], :long
+    ffi_func :gpu_core_profile_wait_time_us,    [:ptr, :long], :double
+    ffi_func :gpu_core_profile_wait_has_gpu_us, [:ptr, :long], :long
+    ffi_func :gpu_core_profile_wait_gpu_us,     [:ptr, :long], :double
+
+    ffi_func :gpu_core_profile_transfer_count,   [:ptr], :long
+    ffi_func :gpu_core_profile_transfer_bytes,   [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_transfer_time_us, [:ptr, :long], :double
+
+    ffi_func :gpu_core_profile_counters_supported,  [:ptr], :long
+    ffi_func :gpu_core_profile_counters_reason,     [:ptr], :str
+    ffi_func :gpu_core_profile_counter_count,       [:ptr], :long
+    ffi_func :gpu_core_profile_counter_index,       [:ptr, :long], :long
+    ffi_func :gpu_core_profile_counter_name,        [:ptr, :long], :str
+    ffi_func :gpu_core_profile_counter_category,    [:ptr, :long], :str
+    ffi_func :gpu_core_profile_counter_description, [:ptr, :long], :str
+    ffi_func :gpu_core_profile_counter_unit,        [:ptr, :long], :str
+    ffi_func :gpu_core_profile_counter_scope,       [:ptr, :long], :str
+    ffi_func :gpu_core_profile_counter_storage,     [:ptr, :long], :str
+
+    ffi_func :gpu_core_measure_bandwidth,        [:int64, :long, :long], :long
+    ffi_func :gpu_core_bw_last_bytes,            [], :int64
+    ffi_func :gpu_core_bw_last_transferred,      [], :int64
+    ffi_func :gpu_core_bw_last_iterations,       [], :long
+    ffi_func :gpu_core_bw_last_time_us,          [], :double
+    ffi_func :gpu_core_bw_last_valid,            [], :long
+    ffi_func :gpu_core_bw_last_gb_s,             [], :double
+    ffi_func :gpu_core_bw_last_clock_gpu,        [], :long
+    ffi_func :gpu_core_measured_bandwidth_valid, [], :long
+    ffi_func :gpu_core_measured_bandwidth,       [], :double
+
+    ffi_func :gpu_core_counters_query,       [], :long
+    ffi_func :gpu_core_counters_supported,   [], :long
+    ffi_func :gpu_core_counters_reason,      [], :str
+    ffi_func :gpu_core_counters_count,       [], :long
+    ffi_func :gpu_core_counters_index,       [:long], :long
+    ffi_func :gpu_core_counters_name,        [:long], :str
+    ffi_func :gpu_core_counters_category,    [:long], :str
+    ffi_func :gpu_core_counters_description, [:long], :str
+    ffi_func :gpu_core_counters_unit,        [:long], :str
+    ffi_func :gpu_core_counters_scope,       [:long], :str
+    ffi_func :gpu_core_counters_storage,     [:long], :str
+
+    ffi_func :gpu_core_bench_begin,       [:long, :long, :long], :long
+    ffi_func :gpu_core_bench_warmup_done, [], :long
+    ffi_func :gpu_core_bench_iter_begin,  [], :void
+    ffi_func :gpu_core_bench_iter_end,    [:long], :long
+    ffi_func :gpu_core_bench_abort,       [], :void
+    ffi_func :gpu_core_bench_finish,      [], :ptr
+    ffi_func :gpu_core_bench_release,     [:ptr], :void
+    ffi_func :gpu_core_bench_n,           [:ptr], :long
+    ffi_func :gpu_core_bench_warmup,      [:ptr], :long
+    ffi_func :gpu_core_bench_device,      [:ptr], :str
+    ffi_func :gpu_core_bench_has_gpu,     [:ptr], :long
+    ffi_func :gpu_core_bench_to_s,        [:ptr], :str
+    ffi_func :gpu_core_bench_samples,     [:ptr, :long], :long
+    ffi_func :gpu_core_bench_mean_us,     [:ptr, :long], :double
+    ffi_func :gpu_core_bench_stddev_us,   [:ptr, :long], :double
+    ffi_func :gpu_core_bench_min_us,      [:ptr, :long], :double
+    ffi_func :gpu_core_bench_median_us,   [:ptr, :long], :double
+    ffi_func :gpu_core_bench_max_us,      [:ptr, :long], :double
+    ffi_func :gpu_core_bench_time_us_at,  [:ptr, :long, :long], :double
   end
 
   class Error < StandardError; end
@@ -374,6 +479,349 @@ module GPU
   def self.pool_limit=(bytes)
     Native.gpu_core_set_pool_limit(bytes_arg("GPU.pool_limit=", bytes))
     bytes
+  end
+
+  # ---- Profiler (src/core/gpu_profile_core.h) ----
+
+  class BenchmarkResult < Hash
+    def initialize(summary)
+      super()
+      @summary = summary
+    end
+
+    def to_s
+      @summary
+    end
+  end
+
+  class Profile
+    # A profile comes from GPU.profile. mruby undefines new; here it is
+    # private, so GPU::Profile.new raises NoMethodError too.
+    private_class_method :new
+
+    def self.wrap(handle)
+      p = allocate
+      p.adopt(handle)
+      p
+    end
+
+    def self.releaser(handle)
+      proc { GPU::Native.gpu_core_profile_release(handle) }
+    end
+
+    def adopt(handle)
+      raise TypeError, "#{self.class} already has a profile" unless @handle.nil?
+      @handle = handle
+      ObjectSpace.define_finalizer(self, Profile.releaser(handle))
+    end
+
+    def dispatches
+      count = GPU::Native.gpu_core_profile_dispatch_count(@handle)
+      ary = []
+      i = 0
+      while i < count
+        batch = GPU::Native.gpu_core_profile_dispatch_batch(@handle, i)
+        ran = batch >= 0
+        bw = GPU::Native.gpu_core_profile_dispatch_has_bandwidth(@handle, i) != 0 ?
+               GPU::Native.gpu_core_profile_dispatch_bandwidth_gb_s(@handle, i) : nil
+        ratio = GPU::Native.gpu_core_profile_dispatch_has_bandwidth_ratio(@handle, i) != 0 ?
+                  GPU::Native.gpu_core_profile_dispatch_bandwidth_ratio(@handle, i) : nil
+        ary << {
+          label: GPU::Native.gpu_core_profile_dispatch_label(@handle, i),
+          source: GPU::Native.gpu_core_profile_dispatch_source(@handle, i),
+          batch: ran ? batch : nil,
+          time_us: ran ? GPU::Native.gpu_core_profile_dispatch_time_us(@handle, i) : nil,
+          clock: ran ? (GPU::Native.gpu_core_profile_dispatch_clock_gpu(@handle, i) != 0 ? :gpu : :cpu) : nil,
+          groups: [
+            GPU::Native.gpu_core_profile_dispatch_group(@handle, i, 0),
+            GPU::Native.gpu_core_profile_dispatch_group(@handle, i, 1),
+            GPU::Native.gpu_core_profile_dispatch_group(@handle, i, 2)
+          ],
+          bytes: GPU::Native.gpu_core_profile_dispatch_bytes(@handle, i),
+          bandwidth_gb_s: bw,
+          bandwidth_ratio: ratio
+        }
+        i += 1
+      end
+      ary
+    end
+
+    def fusion_suggestions
+      count = GPU::Native.gpu_core_profile_fusion_count(@handle)
+      ary = []
+      i = 0
+      while i < count
+        start_idx = GPU::Native.gpu_core_profile_fusion_start(@handle, i)
+        len = GPU::Native.gpu_core_profile_fusion_len(@handle, i)
+        labels = []
+        k = 0
+        while k < len
+          labels << GPU::Native.gpu_core_profile_dispatch_label(@handle, start_idx + k)
+          k += 1
+        end
+        bytes = GPU::Native.gpu_core_profile_fusion_bytes(@handle, i)
+        ary << {
+          start: start_idx,
+          count: len,
+          labels: labels,
+          batch: GPU::Native.gpu_core_profile_fusion_batch(@handle, i),
+          elements: GPU::Native.gpu_core_profile_fusion_elements(@handle, i),
+          bytes: bytes > 0 ? bytes : nil,
+          time_us: GPU::Native.gpu_core_profile_fusion_time_us(@handle, i),
+          source: GPU::Native.gpu_core_profile_fusion_source(@handle, i)
+        }
+        i += 1
+      end
+      ary
+    end
+
+    def measured_bandwidth
+      GPU::Native.gpu_core_profile_has_bandwidth(@handle) != 0 ?
+        GPU::Native.gpu_core_profile_measured_bandwidth(@handle) : nil
+    end
+
+    def counters
+      count = GPU::Native.gpu_core_profile_counter_count(@handle)
+      list = []
+      i = 0
+      while i < count
+        list << {
+          index: GPU::Native.gpu_core_profile_counter_index(@handle, i),
+          name: GPU::Native.gpu_core_profile_counter_name(@handle, i),
+          category: GPU::Native.gpu_core_profile_counter_category(@handle, i),
+          description: GPU::Native.gpu_core_profile_counter_description(@handle, i),
+          unit: GPU::Native.gpu_core_profile_counter_unit(@handle, i).to_sym,
+          scope: GPU::Native.gpu_core_profile_counter_scope(@handle, i).to_sym,
+          storage: GPU::Native.gpu_core_profile_counter_storage(@handle, i).to_sym
+        }
+        i += 1
+      end
+      {
+        supported: GPU::Native.gpu_core_profile_counters_supported(@handle) != 0,
+        extension: "VK_KHR_performance_query",
+        sampling: false,
+        reason: GPU::Native.gpu_core_profile_counters_reason(@handle),
+        count: count,
+        counters: list
+      }
+    end
+
+    def waits
+      count = GPU::Native.gpu_core_profile_wait_count(@handle)
+      ary = []
+      i = 0
+      while i < count
+        gpu_us = GPU::Native.gpu_core_profile_wait_has_gpu_us(@handle, i) != 0 ?
+                   GPU::Native.gpu_core_profile_wait_gpu_us(@handle, i) : nil
+        ary << {
+          reason: GPU::Native.gpu_core_profile_wait_reason(@handle, i).to_sym,
+          batch: i,
+          dispatches: GPU::Native.gpu_core_profile_wait_dispatches(@handle, i),
+          time_us: GPU::Native.gpu_core_profile_wait_time_us(@handle, i),
+          gpu_us: gpu_us
+        }
+        i += 1
+      end
+      ary
+    end
+
+    def transfers
+      count = GPU::Native.gpu_core_profile_transfer_count(@handle)
+      ary = []
+      i = 0
+      while i < count
+        ary << {
+          bytes: GPU::Native.gpu_core_profile_transfer_bytes(@handle, i),
+          time_us: GPU::Native.gpu_core_profile_transfer_time_us(@handle, i)
+        }
+        i += 1
+      end
+      ary
+    end
+
+    def clock
+      GPU::Native.gpu_core_profile_clock_gpu(@handle) != 0 ? :gpu : :cpu
+    end
+
+    def time_us
+      GPU::Native.gpu_core_profile_time_us(@handle)
+    end
+
+    def table
+      s = GPU::Native.gpu_core_profile_table(@handle)
+      GPU.raise_last if s == nil
+      s
+    end
+
+    def to_s
+      table
+    end
+
+    def trace
+      s = GPU::Native.gpu_core_profile_trace(@handle)
+      GPU.raise_last if s == nil
+      s
+    end
+
+    def write_trace(path)
+      unless path.is_a?(String)
+        raise TypeError, "GPU::Profile#write_trace expects a String, got #{path.class}"
+      end
+      raise ArgumentError, "string contains null byte" if path.include?("\0")
+      GPU.raise_last if GPU::Native.gpu_core_profile_write_trace(@handle, path) != 0
+      path
+    end
+
+    def inspect
+      s = GPU::Native.gpu_core_profile_inspect(@handle)
+      GPU.raise_last if s == nil
+      s
+    end
+  end
+
+  def self.profiling?
+    GPU::Native.gpu_core_profiling != 0
+  end
+
+  def self.measured_bandwidth
+    GPU::Native.gpu_core_measured_bandwidth_valid != 0 ? GPU::Native.gpu_core_measured_bandwidth : nil
+  end
+
+  def self.measure_bandwidth(bytes: 4 << 20, iterations: 10, timestamps: true)
+    unless bytes.is_a?(Integer) && int64?(bytes)
+      raise TypeError, "GPU.measure_bandwidth: bytes must be an Integer, got #{bytes.class}"
+    end
+    unless iterations.is_a?(Integer) && int64?(iterations)
+      raise TypeError, "GPU.measure_bandwidth: iterations must be an Integer, got #{iterations.class}"
+    end
+    raise_last if GPU::Native.gpu_core_measure_bandwidth(bytes, iterations, timestamps ? 1 : 0) != 0
+    {
+      bytes: GPU::Native.gpu_core_bw_last_bytes,
+      transferred_bytes: GPU::Native.gpu_core_bw_last_transferred,
+      iterations: GPU::Native.gpu_core_bw_last_iterations,
+      time_us: GPU::Native.gpu_core_bw_last_time_us,
+      bandwidth_gb_s: GPU::Native.gpu_core_bw_last_valid != 0 ? GPU::Native.gpu_core_bw_last_gb_s : nil,
+      clock: GPU::Native.gpu_core_bw_last_clock_gpu != 0 ? :gpu : :cpu
+    }
+  end
+
+  def self.counters
+    raise_last if GPU::Native.gpu_core_counters_query != 0
+    count = GPU::Native.gpu_core_counters_count
+    list = []
+    i = 0
+    while i < count
+      list << {
+        index: GPU::Native.gpu_core_counters_index(i),
+        name: GPU::Native.gpu_core_counters_name(i),
+        category: GPU::Native.gpu_core_counters_category(i),
+        description: GPU::Native.gpu_core_counters_description(i),
+        unit: GPU::Native.gpu_core_counters_unit(i).to_sym,
+        scope: GPU::Native.gpu_core_counters_scope(i).to_sym,
+        storage: GPU::Native.gpu_core_counters_storage(i).to_sym
+      }
+      i += 1
+    end
+    {
+      supported: GPU::Native.gpu_core_counters_supported != 0,
+      extension: "VK_KHR_performance_query",
+      sampling: false,
+      reason: GPU::Native.gpu_core_counters_reason,
+      count: count,
+      counters: list
+    }
+  end
+
+  def self.profile(timestamps: :__gpu_profile_default__, bandwidth: false)
+    raise ArgumentError, "GPU.profile needs a block: GPU.profile { ... }" unless block_given?
+    ts_given = timestamps == :__gpu_profile_default__ ? 0 : 1
+    ts_want = (ts_given == 0 || timestamps) ? 1 : 0
+    if bandwidth && measured_bandwidth.nil?
+      if GPU::Native.gpu_core_profile_depth > 0
+        raise ArgumentError,
+              "GPU.profile(bandwidth: true) cannot run the bandwidth probe inside another GPU.profile block"
+      end
+      measure_bandwidth(timestamps: ts_want != 0)
+    end
+    raise_last if GPU::Native.gpu_core_profile_open(ts_given, ts_want) != 0
+    ok = false
+    handle = nil
+    begin
+      yield
+      raise_last if GPU::Native.gpu_core_profile_finish_block != 0
+      ok = true
+    ensure
+      handle = GPU::Native.gpu_core_profile_close(ok ? 1 : 0)
+    end
+    raise_last if handle == nil
+    Profile.wrap(handle)
+  end
+
+  def self.bench_stats_hash(handle, is_gpu)
+    count = GPU::Native.gpu_core_bench_samples(handle, is_gpu)
+    times = []
+    i = 0
+    while i < count
+      times << GPU::Native.gpu_core_bench_time_us_at(handle, is_gpu, i)
+      i += 1
+    end
+    {
+      samples: count,
+      mean_us: GPU::Native.gpu_core_bench_mean_us(handle, is_gpu),
+      stddev_us: GPU::Native.gpu_core_bench_stddev_us(handle, is_gpu),
+      min_us: GPU::Native.gpu_core_bench_min_us(handle, is_gpu),
+      median_us: GPU::Native.gpu_core_bench_median_us(handle, is_gpu),
+      max_us: GPU::Native.gpu_core_bench_max_us(handle, is_gpu),
+      times_us: times
+    }
+  end
+  private_class_method :bench_stats_hash
+
+  def self.benchmark(n: 100, warmup: 5, timestamps: true)
+    raise ArgumentError, "GPU.benchmark needs a block: GPU.benchmark { ... }" unless block_given?
+    unless n.is_a?(Integer) && int64?(n)
+      raise TypeError, "GPU.benchmark: n must be an Integer, got #{n.class}"
+    end
+    unless warmup.is_a?(Integer) && int64?(warmup)
+      raise TypeError, "GPU.benchmark: warmup must be an Integer, got #{warmup.class}"
+    end
+    raise_last if GPU::Native.gpu_core_bench_begin(n, warmup, timestamps ? 1 : 0) != 0
+    ok = false
+    begin
+      w = 0
+      while w < warmup
+        yield
+        raise_last if GPU::Native.gpu_core_bench_warmup_done != 0
+        w += 1
+      end
+      i = 0
+      while i < n
+        GPU::Native.gpu_core_bench_iter_begin
+        yield
+        raise_last if GPU::Native.gpu_core_bench_iter_end(i) != 0
+        i += 1
+      end
+      ok = true
+    ensure
+      GPU::Native.gpu_core_bench_abort unless ok
+    end
+    handle = GPU::Native.gpu_core_bench_finish
+    raise_last if handle == nil
+    begin
+      summary = GPU::Native.gpu_core_bench_to_s(handle)
+      raise_last if summary == nil
+      has_gpu = GPU::Native.gpu_core_bench_has_gpu(handle) != 0
+      result = BenchmarkResult.new(summary)
+      result[:n] = GPU::Native.gpu_core_bench_n(handle)
+      result[:warmup] = GPU::Native.gpu_core_bench_warmup(handle)
+      result[:device] = GPU::Native.gpu_core_bench_device(handle)
+      result[:clock] = has_gpu ? :gpu : :cpu
+      result[:cpu] = bench_stats_hash(handle, 0)
+      result[:gpu] = has_gpu ? bench_stats_hash(handle, 1) : nil
+      result
+    ensure
+      GPU::Native.gpu_core_bench_release(handle)
+    end
   end
 
   Native.gpu_core_set_collect(method(:collect))
