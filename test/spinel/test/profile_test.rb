@@ -103,6 +103,73 @@ rescue SystemCallError => e
   puts "#{e.is_a?(SystemCallError)} #{e.message.include?("/no/such/dir/report.html")}"
 end
 
+puts "== json snapshot and diff"
+j = empty.to_json
+puts j.include?('"schema":"mruby-gpu-profile/1"')
+reloaded = GPU::Profile.from_json(j)
+puts reloaded.is_a?(GPU::Profile)
+puts reloaded.clock == empty.clock
+puts reloaded.dispatches.size == 0
+puts reloaded.table == empty.table
+puts error_of { GPU::Profile.from_json(123) }
+puts error_of { GPU::Profile.load_json(123) }
+puts error_of { GPU::Profile.from_json("{bad") }.include?("ArgumentError: GPU::Profile.from_json")
+puts error_of { GPU::Profile.from_json("{}") }.include?("schema")
+puts error_of { GPU::Profile.from_json('{"schema":"other/1"}') }.include?("schema")
+begin
+  empty.write_json("/no/such/dir/snap.json")
+  puts "nothing raised"
+rescue SystemCallError => e
+  puts "#{e.is_a?(SystemCallError)} #{e.message.include?("/no/such/dir/snap.json")}"
+end
+begin
+  GPU::Profile.load_json("/no/such/dir/snap.json")
+  puts "nothing raised"
+rescue SystemCallError => e
+  puts "#{e.is_a?(SystemCallError)} #{e.message.include?("/no/such/dir/snap.json")}"
+end
+
+puts error_of { GPU::Profile.diff("bad", empty) }
+s_before = '{"schema":"mruby-gpu-profile/1","device":"DevA","clock":"gpu","asked_timestamps":true,' +
+  '"duration_ns":2000000,"timestamp_period_ns":1.0,"timestamp_valid_bits":64,"lost":0,' +
+  '"measured_bandwidth_gb_s":10.0,"measured_bandwidth_clock":"gpu",' +
+  '"dispatches":[' +
+    '{"label":"axpy","source":"app.rb:10","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":262144,"record_start_ns":0,"record_end_ns":1000,"start_ns":100000,"end_ns":500000},' +
+    '{"label":"inc","source":"app.rb:11","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":131072,"record_start_ns":1000,"record_end_ns":2000,"start_ns":500000,"end_ns":700000}' +
+  '],"waits":[{"reason":"buffer","dispatches":2,"start_ns":50000,"end_ns":750000,"gpu_ns":600000,"failed":false}],' +
+  '"transfers":[],"fusion_suggestions":[],' +
+  '"memory":{"start_live_bytes":0,"start_pool_bytes":0,"end_live_bytes":131072,"end_pool_bytes":0,' +
+    '"events":[{"time_ns":100,"kind":"alloc_miss","size":131072,"allocated":131072,"live_bytes":131072,"pool_bytes":0,"source":"app.rb:10"}],' +
+    '"gc_events":[{"reason":"threshold","start_ns":200,"end_ns":500,"bytes_before":131072,"bytes_after":65536,"graveyard_bytes":0,"buffers_before":2,"buffers_after":1}]},' +
+  '"counters":{"supported":false,"reason":"none","counters":[]}}'
+s_after = '{"schema":"mruby-gpu-profile/1","device":"DevB","clock":"gpu","asked_timestamps":true,' +
+  '"duration_ns":1000000,"timestamp_period_ns":1.0,"timestamp_valid_bits":64,"lost":0,' +
+  '"measured_bandwidth_gb_s":20.0,"measured_bandwidth_clock":"gpu",' +
+  '"dispatches":[' +
+    '{"label":"axpy","source":"app.rb:10","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":262144,"record_start_ns":0,"record_end_ns":1000,"start_ns":100000,"end_ns":300000},' +
+    '{"label":"fuse","source":"app.rb:20","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":131072,"record_start_ns":1000,"record_end_ns":2000,"start_ns":300000,"end_ns":400000}' +
+  '],"waits":[{"reason":"buffer","dispatches":2,"start_ns":50000,"end_ns":450000,"gpu_ns":300000,"failed":false}],' +
+  '"transfers":[],"fusion_suggestions":[],' +
+  '"memory":{"start_live_bytes":0,"start_pool_bytes":131072,"end_live_bytes":131072,"end_pool_bytes":0,' +
+    '"events":[{"time_ns":100,"kind":"alloc_hit","size":131072,"allocated":131072,"live_bytes":131072,"pool_bytes":0,"source":"app.rb:10"}],' +
+    '"gc_events":[]},"counters":{"supported":false,"reason":"none","counters":[]}}'
+pb = GPU::Profile.from_json(s_before)
+pa = GPU::Profile.from_json(s_after)
+diff = GPU::Profile.diff(pb, pa)
+puts diff.is_a?(Hash)
+puts diff.keys.join(" ")
+puts diff.to_s == diff[:table]
+puts diff[:summary][:before_device]
+puts diff[:summary][:after_device]
+puts diff[:summary][:wall_us][:delta_us].to_i
+puts diff[:summary][:gpu_us][:delta_us].to_i
+puts diff[:summary][:dispatches][:delta]
+puts diff[:memory][:gc_count][:delta]
+puts diff[:operations].map { |o| "#{o[:label]}:#{o[:status]}" }.join(" ")
+puts diff[:sources].map { |s| "#{s[:source]}:#{s[:status]}" }.join(" ")
+puts diff.to_s.include?("GPU::Profile.diff")
+puts diff.to_s.include?("different devices")
+
 puts "== counters"
 c = GPU.counters
 puts c.keys.join(" ")

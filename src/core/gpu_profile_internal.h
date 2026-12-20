@@ -167,6 +167,7 @@ struct gpu_core_profile {
   char *table_cache;
   char *trace_cache;
   char *html_cache;
+  char *json_cache;
   char *inspect_cache;
 };
 
@@ -191,5 +192,10 @@ uint64_t    gpu_prof_since(const gpu_core_profile *r, uint64_t t);
 uint32_t    gpu_prof_fusion_group_of(const gpu_core_profile *r, uint32_t idx);
 double      gpu_prof_dispatch_bw(const ProfDispatch *d, int *ok_out);
 double      gpu_prof_ratio_to_peak(double bw, int bw_ok, const gpu_core_profile *r, int *ok_out);
+int         gpu_prof_build_roofline(gpu_core_profile *r);
+int         gpu_prof_build_memory_diagnostics(gpu_core_profile *r);
+const char *gpu_prof_static_counter_unit(const char *s);
+const char *gpu_prof_static_counter_scope(const char *s);
+const char *gpu_prof_static_counter_storage(const char *s);
 
 #endif

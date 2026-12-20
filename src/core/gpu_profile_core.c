@@ -1017,7 +1017,7 @@ static uint8_t classify_bottleneck(uint64_t bytes, uint64_t ns, double ratio, in
   return PROF_BOTTLENECK_COMPUTE_BOUND;
 }
 
-static int build_roofline(gpu_core_profile *r) {
+int gpu_prof_build_roofline(gpu_core_profile *r) {
   memset(r->roof_counts, 0, sizeof(r->roof_counts));
 
   for (uint32_t i = 0; i < r->nd; i++) {
@@ -1126,7 +1126,7 @@ static int add_warning(gpu_core_profile *r, uint32_t *cap, const char *fmt, ...)
   return 1;
 }
 
-static int build_memory_diagnostics(gpu_core_profile *r) {
+int gpu_prof_build_memory_diagnostics(gpu_core_profile *r) {
   uint64_t peak_live = r->mem_start_live;
   uint64_t peak_total = add_sat_u64(r->mem_start_live, r->mem_start_pool);
   if (r->mem_end_live > peak_live) peak_live = r->mem_end_live;
@@ -1232,6 +1232,41 @@ static int build_memory_diagnostics(gpu_core_profile *r) {
   return 1;
 }
 
+const char *gpu_prof_static_counter_unit(const char *s) {
+  static const char *const names[] = {
+    "generic", "percentage", "nanoseconds", "bytes", "bytes_per_second",
+    "kelvin", "watts", "volts", "amps", "hertz", "cycles", "unknown"
+  };
+  if (s) {
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      if (strcmp(s, names[i]) == 0) return names[i];
+    }
+  }
+  return "unknown";
+}
+
+const char *gpu_prof_static_counter_scope(const char *s) {
+  static const char *const names[] = { "command_buffer", "render_pass", "command", "unknown" };
+  if (s) {
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      if (strcmp(s, names[i]) == 0) return names[i];
+    }
+  }
+  return "unknown";
+}
+
+const char *gpu_prof_static_counter_storage(const char *s) {
+  static const char *const names[] = {
+    "int32", "int64", "uint32", "uint64", "float32", "float64", "unknown"
+  };
+  if (s) {
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      if (strcmp(s, names[i]) == 0) return names[i];
+    }
+  }
+  return "unknown";
+}
+
 /* ---- Profile creation and lifetime ---- */
 
 void gpu_core_profile_release(gpu_core_profile *r) {
@@ -1257,6 +1292,7 @@ void gpu_core_profile_release(gpu_core_profile *r) {
   free(r->table_cache);
   free(r->trace_cache);
   free(r->html_cache);
+  free(r->json_cache);
   free(r->inspect_cache);
   free(r);
 }
@@ -1338,7 +1374,7 @@ static gpu_core_profile *profile_extract(const ProfMark *m, uint64_t end) {
     r->ncounters = P.ncounters;
   }
   snprintf(r->device, sizeof(r->device), "%s", gpu_core_device_name());
-  if (!build_fusion_runs(r) || !build_roofline(r) || !build_memory_diagnostics(r)) {
+  if (!build_fusion_runs(r) || !gpu_prof_build_roofline(r) || !gpu_prof_build_memory_diagnostics(r)) {
     gpu_core_profile_release(r);
     return NULL;
   }

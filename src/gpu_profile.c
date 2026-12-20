@@ -568,6 +568,230 @@ static mrb_value profile_write_html(mrb_state *mrb, mrb_value self) {
   return path;
 }
 
+static mrb_value profile_to_json(mrb_state *mrb, mrb_value self) {
+  const char *s = gpu_core_profile_to_json(get_profile(mrb, self));
+  if (!s) gpu_mrb_raise_last(mrb);
+  return mrb_str_new_cstr(mrb, s);
+}
+
+static mrb_value profile_write_json(mrb_state *mrb, mrb_value self) {
+  mrb_value path;
+  mrb_get_args(mrb, "S", &path);
+  const char *p = mrb_string_value_cstr(mrb, &path);
+  if (gpu_core_profile_write_json(get_profile(mrb, self), p) != 0) {
+    gpu_mrb_raise_last(mrb);
+  }
+  return path;
+}
+
+static mrb_value profile_s_from_json(mrb_state *mrb, mrb_value self) {
+  mrb_value v;
+  mrb_get_args(mrb, "o", &v);
+  if (!mrb_string_p(v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Profile.from_json expects a String, got %s",
+               mrb_obj_classname(mrb, v));
+  }
+  gpu_core_profile *r = gpu_core_profile_from_json(RSTRING_PTR(v), (size_t)RSTRING_LEN(v));
+  if (!r) gpu_mrb_raise_last(mrb);
+  return mrb_obj_value(mrb_data_object_alloc(mrb, mrb_class_ptr(self), r, &profile_type));
+}
+
+static mrb_value profile_s_load_json(mrb_state *mrb, mrb_value self) {
+  mrb_value v;
+  mrb_get_args(mrb, "o", &v);
+  if (!mrb_string_p(v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "GPU::Profile.load_json expects a String, got %s",
+               mrb_obj_classname(mrb, v));
+  }
+  const char *p = mrb_string_value_cstr(mrb, &v);
+  gpu_core_profile *r = gpu_core_profile_load_json(p);
+  if (!r) gpu_mrb_raise_last(mrb);
+  return mrb_obj_value(mrb_data_object_alloc(mrb, mrb_class_ptr(self), r, &profile_type));
+}
+
+static mrb_value diff_metric_hash(mrb_state *mrb, const gpu_core_profile_diff *d, long metric) {
+  mrb_value h = mrb_hash_new(mrb);
+  hset(mrb, h, "before_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_metric_before_us(d, metric)));
+  hset(mrb, h, "after_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_metric_after_us(d, metric)));
+  hset(mrb, h, "delta_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_metric_delta_us(d, metric)));
+  hset(mrb, h, "delta_pct",
+       gpu_core_diff_metric_has_delta_pct(d, metric)
+         ? mrb_float_value(mrb, (mrb_float)gpu_core_diff_metric_delta_pct(d, metric))
+         : mrb_nil_value());
+  hset(mrb, h, "speedup",
+       gpu_core_diff_metric_has_speedup(d, metric)
+         ? mrb_float_value(mrb, (mrb_float)gpu_core_diff_metric_speedup(d, metric))
+         : mrb_nil_value());
+  return h;
+}
+
+static mrb_value diff_count_hash(mrb_state *mrb, int64_t before, int64_t after, int64_t delta) {
+  mrb_value h = mrb_hash_new(mrb);
+  hset(mrb, h, "before", i64_value(mrb, before));
+  hset(mrb, h, "after", i64_value(mrb, after));
+  hset(mrb, h, "delta", i64_value(mrb, delta));
+  return h;
+}
+
+static mrb_value diff_to_s(mrb_state *mrb, mrb_value self) {
+  mrb_value s = mrb_hash_get(mrb, self, sym(mrb, "table"));
+  if (mrb_string_p(s)) return mrb_str_dup(mrb, s);
+  return mrb_inspect(mrb, self);
+}
+
+static mrb_value profile_s_diff(mrb_state *mrb, mrb_value self) {
+  (void)self;
+  mrb_value vb, va;
+  mrb_get_args(mrb, "oo", &vb, &va);
+  gpu_core_profile *pb = (gpu_core_profile *)mrb_data_check_get_ptr(mrb, vb, &profile_type);
+  gpu_core_profile *pa = (gpu_core_profile *)mrb_data_check_get_ptr(mrb, va, &profile_type);
+  if (!pb || !pa) {
+    mrb_raisef(mrb, E_TYPE_ERROR,
+      "GPU::Profile.diff expects two GPU::Profile objects, got %s and %s",
+      mrb_obj_classname(mrb, vb), mrb_obj_classname(mrb, va));
+  }
+  gpu_core_profile_diff *d = gpu_core_profile_diff_create(pb, pa);
+  if (!d) gpu_mrb_raise_last(mrb);
+  const char *table = gpu_core_profile_diff_table(d);
+  if (!table) {
+    gpu_core_profile_diff_release(d);
+    gpu_mrb_raise_last(mrb);
+  }
+
+  mrb_value root = mrb_hash_new(mrb);
+  mrb_value summary = mrb_hash_new(mrb);
+  hset(mrb, summary, "before_device", mrb_str_new_cstr(mrb, gpu_core_diff_before_device(d)));
+  hset(mrb, summary, "after_device", mrb_str_new_cstr(mrb, gpu_core_diff_after_device(d)));
+  hset(mrb, summary, "before_clock", sym(mrb, gpu_core_diff_before_clock_gpu(d) ? "gpu" : "cpu"));
+  hset(mrb, summary, "after_clock", sym(mrb, gpu_core_diff_after_clock_gpu(d) ? "gpu" : "cpu"));
+  hset(mrb, summary, "wall_us", diff_metric_hash(mrb, d, 0));
+  hset(mrb, summary, "gpu_us", diff_metric_hash(mrb, d, 1));
+  hset(mrb, summary, "wait_us", diff_metric_hash(mrb, d, 2));
+  hset(mrb, summary, "dispatches",
+       diff_count_hash(mrb, gpu_core_diff_count_before(d, 0), gpu_core_diff_count_after(d, 0), gpu_core_diff_count_delta(d, 0)));
+  hset(mrb, summary, "waits",
+       diff_count_hash(mrb, gpu_core_diff_count_before(d, 1), gpu_core_diff_count_after(d, 1), gpu_core_diff_count_delta(d, 1)));
+  mrb_value tr = diff_count_hash(mrb, gpu_core_diff_count_before(d, 2), gpu_core_diff_count_after(d, 2), gpu_core_diff_count_delta(d, 2));
+  hset(mrb, tr, "before_bytes", i64_value(mrb, gpu_core_diff_count_before(d, 3)));
+  hset(mrb, tr, "after_bytes", i64_value(mrb, gpu_core_diff_count_after(d, 3)));
+  hset(mrb, tr, "delta_bytes", i64_value(mrb, gpu_core_diff_count_delta(d, 3)));
+  hset(mrb, summary, "transfers", tr);
+  hset(mrb, summary, "fusion_suggestions",
+       diff_count_hash(mrb, gpu_core_diff_count_before(d, 4), gpu_core_diff_count_after(d, 4), gpu_core_diff_count_delta(d, 4)));
+  hset(mrb, root, "summary", summary);
+
+  mrb_value mem = mrb_hash_new(mrb);
+  static const char *const mkeys[7] = {
+    "peak_bytes", "peak_live_bytes", "allocs", "alloc_bytes", "pool_hits", "pool_misses", "gc_count"
+  };
+  for (long i = 0; i < 7; i++) {
+    hset(mrb, mem, mkeys[i],
+         diff_count_hash(mrb, gpu_core_diff_mem_before(d, i), gpu_core_diff_mem_after(d, i), gpu_core_diff_mem_delta(d, i)));
+  }
+  mrb_value hr = mrb_hash_new(mrb);
+  long hb = gpu_core_diff_mem_has_hit_rate_before(d);
+  long ha = gpu_core_diff_mem_has_hit_rate_after(d);
+  double rb = hb ? gpu_core_diff_mem_hit_rate_before(d) : 0.0;
+  double ra = ha ? gpu_core_diff_mem_hit_rate_after(d) : 0.0;
+  hset(mrb, hr, "before", hb ? mrb_float_value(mrb, (mrb_float)rb) : mrb_nil_value());
+  hset(mrb, hr, "after", ha ? mrb_float_value(mrb, (mrb_float)ra) : mrb_nil_value());
+  hset(mrb, hr, "delta", (hb && ha) ? mrb_float_value(mrb, (mrb_float)(ra - rb)) : mrb_nil_value());
+  hset(mrb, mem, "pool_hit_rate", hr);
+  mrb_value gct = mrb_hash_new(mrb);
+  hset(mrb, gct, "before_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_gc_total_before_us(d)));
+  hset(mrb, gct, "after_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_gc_total_after_us(d)));
+  hset(mrb, gct, "delta_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_gc_total_delta_us(d)));
+  hset(mrb, mem, "gc_total_us", gct);
+  mrb_value gcm = mrb_hash_new(mrb);
+  hset(mrb, gcm, "before_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_gc_max_before_us(d)));
+  hset(mrb, gcm, "after_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_gc_max_after_us(d)));
+  hset(mrb, gcm, "delta_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_gc_max_delta_us(d)));
+  hset(mrb, mem, "gc_max_us", gcm);
+  hset(mrb, root, "memory", mem);
+
+  long nops = gpu_core_diff_op_count(d);
+  mrb_value ops = mrb_ary_new_capa(mrb, (mrb_int)nops);
+  for (long i = 0; i < nops; i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value oh = mrb_hash_new(mrb);
+    hset(mrb, oh, "label", mrb_str_new_cstr(mrb, gpu_core_diff_op_label(d, i)));
+    hset(mrb, oh, "status", sym(mrb, gpu_core_diff_op_status(d, i)));
+    hset(mrb, oh, "before_count", mrb_fixnum_value((mrb_int)gpu_core_diff_op_before_count(d, i)));
+    hset(mrb, oh, "after_count", mrb_fixnum_value((mrb_int)gpu_core_diff_op_after_count(d, i)));
+    hset(mrb, oh, "delta_count", mrb_fixnum_value((mrb_int)gpu_core_diff_op_delta_count(d, i)));
+    hset(mrb, oh, "before_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_op_before_us(d, i)));
+    hset(mrb, oh, "after_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_op_after_us(d, i)));
+    hset(mrb, oh, "delta_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_op_delta_us(d, i)));
+    hset(mrb, oh, "delta_pct",
+         gpu_core_diff_op_has_delta_pct(d, i)
+           ? mrb_float_value(mrb, (mrb_float)gpu_core_diff_op_delta_pct(d, i))
+           : mrb_nil_value());
+    hset(mrb, oh, "speedup",
+         gpu_core_diff_op_has_speedup(d, i)
+           ? mrb_float_value(mrb, (mrb_float)gpu_core_diff_op_speedup(d, i))
+           : mrb_nil_value());
+    hset(mrb, oh, "before_bytes", i64_value(mrb, gpu_core_diff_op_before_bytes(d, i)));
+    hset(mrb, oh, "after_bytes", i64_value(mrb, gpu_core_diff_op_after_bytes(d, i)));
+    hset(mrb, oh, "delta_bytes", i64_value(mrb, gpu_core_diff_op_delta_bytes(d, i)));
+    mrb_ary_push(mrb, ops, oh);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  hset(mrb, root, "operations", ops);
+
+  long nsrcs = gpu_core_diff_source_count(d);
+  mrb_value srcs = mrb_ary_new_capa(mrb, (mrb_int)nsrcs);
+  for (long i = 0; i < nsrcs; i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value sh = mrb_hash_new(mrb);
+    const char *sn = gpu_core_diff_source_name(d, i);
+    hset(mrb, sh, "source", sn ? mrb_str_new_cstr(mrb, sn) : mrb_nil_value());
+    hset(mrb, sh, "status", sym(mrb, gpu_core_diff_source_status(d, i)));
+    hset(mrb, sh, "before_count", mrb_fixnum_value((mrb_int)gpu_core_diff_source_before_count(d, i)));
+    hset(mrb, sh, "after_count", mrb_fixnum_value((mrb_int)gpu_core_diff_source_after_count(d, i)));
+    hset(mrb, sh, "delta_count", mrb_fixnum_value((mrb_int)gpu_core_diff_source_delta_count(d, i)));
+    hset(mrb, sh, "before_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_source_before_us(d, i)));
+    hset(mrb, sh, "after_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_source_after_us(d, i)));
+    hset(mrb, sh, "delta_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_source_delta_us(d, i)));
+    hset(mrb, sh, "delta_pct",
+         gpu_core_diff_source_has_delta_pct(d, i)
+           ? mrb_float_value(mrb, (mrb_float)gpu_core_diff_source_delta_pct(d, i))
+           : mrb_nil_value());
+    hset(mrb, sh, "speedup",
+         gpu_core_diff_source_has_speedup(d, i)
+           ? mrb_float_value(mrb, (mrb_float)gpu_core_diff_source_speedup(d, i))
+           : mrb_nil_value());
+    mrb_ary_push(mrb, srcs, sh);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  hset(mrb, root, "sources", srcs);
+
+  long nw = gpu_core_diff_wait_count(d);
+  mrb_value waits = mrb_ary_new_capa(mrb, (mrb_int)nw);
+  for (long i = 0; i < nw; i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value wh = mrb_hash_new(mrb);
+    hset(mrb, wh, "reason", sym(mrb, gpu_core_diff_wait_reason(d, i)));
+    hset(mrb, wh, "before_count", mrb_fixnum_value((mrb_int)gpu_core_diff_wait_before_count(d, i)));
+    hset(mrb, wh, "after_count", mrb_fixnum_value((mrb_int)gpu_core_diff_wait_after_count(d, i)));
+    hset(mrb, wh, "delta_count", mrb_fixnum_value((mrb_int)gpu_core_diff_wait_delta_count(d, i)));
+    hset(mrb, wh, "before_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_wait_before_us(d, i)));
+    hset(mrb, wh, "after_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_wait_after_us(d, i)));
+    hset(mrb, wh, "delta_us", mrb_float_value(mrb, (mrb_float)gpu_core_diff_wait_delta_us(d, i)));
+    hset(mrb, wh, "delta_pct",
+         gpu_core_diff_wait_has_delta_pct(d, i)
+           ? mrb_float_value(mrb, (mrb_float)gpu_core_diff_wait_delta_pct(d, i))
+           : mrb_nil_value());
+    mrb_ary_push(mrb, waits, wh);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  hset(mrb, root, "waits", waits);
+  hset(mrb, root, "table", mrb_str_new_cstr(mrb, table));
+  gpu_core_profile_diff_release(d);
+
+  mrb_define_singleton_method(mrb, mrb_obj_ptr(root), "to_s", diff_to_s, MRB_ARGS_NONE());
+  return root;
+}
+
 static mrb_value profile_roofline(mrb_state *mrb, mrb_value self) {
   gpu_core_profile *r = get_profile(mrb, self);
   long avail = gpu_core_profile_roofline_available(r);
@@ -723,6 +947,9 @@ void gpu_profile_define(mrb_state *mrb, struct RClass *gpu) {
   struct RClass *c = mrb_define_class_under(mrb, gpu, "Profile", mrb->object_class);
   MRB_SET_INSTANCE_TT(c, MRB_TT_CDATA);
   mrb_undef_class_method(mrb, c, "new");
+  mrb_define_class_method(mrb, c, "from_json", profile_s_from_json, MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, c, "load_json", profile_s_load_json, MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, c, "diff",      profile_s_diff,      MRB_ARGS_REQ(2));
   mrb_define_method(mrb, c, "dispatches",         profile_dispatches,         MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "fusion_suggestions", profile_fusion_suggestions, MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "roofline",           profile_roofline,           MRB_ARGS_NONE());
@@ -739,5 +966,7 @@ void gpu_profile_define(mrb_state *mrb, struct RClass *gpu) {
   mrb_define_method(mrb, c, "write_trace",        profile_write_trace,        MRB_ARGS_REQ(1));
   mrb_define_method(mrb, c, "html",               profile_html,               MRB_ARGS_NONE());
   mrb_define_method(mrb, c, "write_html",         profile_write_html,         MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, c, "to_json",            profile_to_json,            MRB_ARGS_NONE());
+  mrb_define_method(mrb, c, "write_json",         profile_write_json,         MRB_ARGS_REQ(1));
   mrb_define_method(mrb, c, "inspect",            profile_inspect,            MRB_ARGS_NONE());
 }
