@@ -9,13 +9,13 @@
 各 gem は自身のコードと README の隣に、それぞれの詳細な対応表を持っています。
 
 - `mruby-gpu-runtime` — デバイス選択、バッチ処理・同期、メモリプールと GC、プロファイリング、ベンチマーク、帯域幅測定、カウンタ（このリポジトリ。詳細は [README](../README.md)）
-- [`mruby-gpu-narray/docs/numpy-mapping.md`](https://github.com/yujiteshima/mruby-gpu-narray/blob/main/docs/numpy-mapping.md) — dtype、配列生成、変換、`.npy`、shape、スライス、算術、リダクション、FFT・窓関数、複素数配列
+- [`mruby-gpu-narray/docs/numpy-mapping.md`](https://github.com/yujiteshima/mruby-gpu-narray/blob/main/docs/numpy-mapping.md) — dtype、配列生成・乱数、変換、`.npy`、shape、スライス、算術・`matmul`、リダクション、並列プリミティブ（`sort`・`scan`・`histogram`）、FFT・窓関数、複素数配列
 - [`mruby-gpu-kernel/docs/numpy-mapping.md`](https://github.com/yujiteshima/mruby-gpu-kernel/blob/main/docs/numpy-mapping.md) — `GPU.fuse`、`map`/`map2`、`GPU.kernel`、融合リダクション、制御構文、インデックス、AOT 事前コンパイル、`GPU::RawKernel`
 - [`mruby-gpu-image/docs/numpy-mapping.md`](https://github.com/yujiteshima/mruby-gpu-image/blob/main/docs/numpy-mapping.md) — カラーマップ、PNG エンコード／出力、`gaussian_filter`、`zoom`、`correlate`、`convolve`
 - [`mruby-gpu-camera/docs/numpy-mapping.md`](https://github.com/yujiteshima/mruby-gpu-camera/blob/main/docs/numpy-mapping.md) — V4L2 および生 YUYV ファイルからの `GPU::UInt8` キャプチャ
 
 > **検証基準コミット:** 以下のテスト記載はすべて次の `origin/main` で確認済みです。
-> `mruby-gpu-runtime@0ebaa64`、`mruby-gpu-narray@33d4df2`、`mruby-gpu-kernel@f22ac69`、`mruby-gpu-image@a021f35`、`mruby-gpu-camera@78973dd`
+> `mruby-gpu-runtime@92aec77`、`mruby-gpu-narray@4bef030`、`mruby-gpu-kernel@f22ac69`、`mruby-gpu-image@a021f35`、`mruby-gpu-camera@78973dd`
 
 > **共通ルール:**
 > - **`[]=` を除く破壊的（in-place）操作はありません:** 演算子、`reshape`、スライス、`cast`、`real`/`imag`、画像フィルタはすべて新しい GPU 配列を返します。中間バッファと余分なディスパッチを減らすには `GPU.fuse` / `GPU.kernel` を使ってください。
@@ -71,6 +71,8 @@
 | `np.arange(n, dtype=np.float32)` / `cp.arange(...)` | `GPU::SFloat.new(n).seq`（`seq(start, step)`） | ホスト転送なしの 1 ディスパッチで GPU 上に生成。`GPU.fuse` 内で `index`/`row`/`col` を使えば配列確保自体を省けます。 | 多次元では row-major 順。整数 dtype ではラップし、Float の `step` は切り捨てられます。 | `mruby-gpu-narray`: `test/narray_test.rb` (`construction / host transfer`, `dtype classes`, `host values into integer arrays`) |
 | `np.full((2, 3), 7, np.uint8)` / `cp.full(...)` | `GPU::UInt8.new(2, 3).fill(7)` | 遅延バッチ内で GPU 実行。 | 整数 dtype では整数はラップ、Float は切り捨て・飽和。`SComplex#fill` は `NoMethodError`。 | `mruby-gpu-narray`: `test/narray_test.rb` (`construction / host transfer`, `host values into integer arrays`, `complex arrays`) |
 | `np.frombuffer(b, np.float32, count=-1, offset=0)` / `cp.frombuffer(...)` | `GPU::SFloat.frombuffer(b, count: -1, offset: 0)` | 要素ごとの Ruby オブジェクトを作らず連続バイナリを 1 回でコピー。 | ホストバイトオーダーでコピー（ビューではない）。`GPU::SComplex`（8 バイト/要素）を含む全 dtype と埋め込み NUL に対応。任意バイトオフセット可。`count: -1` では残バイト数が要素サイズの倍数であること。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_3d_slice_assign_frombuffer_tests`: `"UInt8.frombuffer"`, `"SFloat.frombuffer with embedded NULs"`, `"SComplex.frombuffer"`, `"frombuffer copies bytes"`) |
+| `rng.random((m, n), dtype=np.float32)` / `cp.random.rand(m, n, dtype=cp.float32)` | `GPU::SFloat.rand(m, n, seed: 42)` または `GPU.rand(m, n, seed: 42)` | カウンタベース Philox-4x32-10 を 1 回の遅延 GPU ディスパッチで直接生成（ホスト転送・CPU 乱数ボトルネックなし）。 | `[0.0, 1.0)` の `GPU::SFloat`（24 ビット精度、`1.0` は出ない）。64 ビット整数 `seed:` 指定時はデバイス・mruby/Spinel をまたいで再現可能、`seed:` 省略（`nil`）時は呼び出しごとに新しいシードを使用。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_matmul_and_rng_tests`); `test/spinel/test/arithmetic_test.rb`, `test/spinel/test/errors_test.rb` |
+| `rng.standard_normal((m, n), dtype=np.float32)` / `cp.random.standard_normal(...)` | `GPU::SFloat.rand_norm(m, n, seed: 42)` または `GPU.rand_norm(m, n, seed: 42)` | Philox-4x32-10＋Box-Muller 変換を 1 回の遅延 GPU ディスパッチで生成。 | 必ず有限値となる標準正規分布 `N(0, 1)` の `GPU::SFloat`。`seed:` の仕様は `rand` と同じ。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_matmul_and_rng_tests`); `test/spinel/test/arithmetic_test.rb`, `test/spinel/test/errors_test.rb` |
 
 ---
 
@@ -118,7 +120,7 @@
 
 ---
 
-## 7. 算術とブロードキャスト (`mruby-gpu-narray`)
+## 7. 算術・ブロードキャスト・行列積 (`mruby-gpu-narray`)
 
 | NumPy / CuPy | mruby | 高速化のポイント | 注意点 | 裏付けテスト |
 |---|---|---|---|---|
@@ -135,10 +137,11 @@
 | `a == b`, `a != b` | `a.eq(b)`, `a.ne(b)` | NumPy ブロードキャスト対応（配列・スカラ）の 1 遅延ディスパッチ。 | `GPU::UInt8`（`0` / `1`）を返します。Ruby の `==` / `!=` は `Array` / `Hash` 互換のためオブジェクト同一性のまま。IEEE-754 の `NaN` 規則（`NaN != x` は `1`）。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_math_compare_where_coerce_tests`); `test/spinel/test/arithmetic_test.rb` |
 | `a < b`, `a <= b`, `a > b`, `a >= b` | `a < b`, `a <= b`, `a > b`, `a >= b`（または `lt`/`le`/`gt`/`ge`） | 遅延バッチ内の 1 ディスパッチ。比較と選択を繋ぐ場合は `GPU.fuse { \|x\| where(x > 0, x, 0) }` でマスク配列を省略できます。 | NumPy ブロードキャスト・IEEE-754 `NaN` 規則の `GPU::UInt8`（`0` / `1`）。mruby・Spinel 双方で移植性を保つため配列を左側（`a > 1`）に書いてください（Spinel は `Numeric#<` の返値を `bool` に変換します）。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_math_compare_where_coerce_tests`); `test/spinel/test/arithmetic_test.rb` |
 | `np.where(cond, a, b)` | `GPU.where(cond, a, b)` | 3 引数 NumPy ブロードキャストの 1 遅延ディスパッチ。式の結果を渡す場合は `GPU.fuse` の `where` を優先。 | 実数配列専用（`a` / `b` は配列または `Integer` / `Float` スカラ）。非ゼロと `NaN` が真、`±0.0` は偽。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_math_compare_where_coerce_tests`); `test/spinel/test/arithmetic_test.rb` |
+| `a @ b`, `np.matmul(a, b)` / `cp.matmul(a, b)` | `a.matmul(b)` または `GPU.matmul(a, b)` | 共有メモリ 16×16 タイル float32 GEMM（`+1` バンクコンフリクト回避パディング）を 1 遅延ディスパッチで実行。バッチ 3 次元 `[B, M, K] × [B, K, N]` も Ruby ループなしで実行できます。 | `GPU::SFloat` 専用（他 dtype は `TypeError`）。2 次元 `[M, K] × [K, N]` およびバッチ 3 次元（`B == 1`・2D/3D バッチブロードキャスト含む）に対応（内径不一致や 1D/4D は `GPU::ShapeError`）。`K == 0` はゼロ埋め。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_matmul_and_rng_tests`); `test/spinel/test/arithmetic_test.rb`, `test/spinel/test/errors_test.rb` |
 
 ---
 
-## 8. リダクションとインデックス変換 (`mruby-gpu-narray`)
+## 8. リダクション・並列プリミティブ・インデックス変換 (`mruby-gpu-narray`)
 
 | NumPy / CuPy | mruby | 高速化のポイント | 注意点 | 裏付けテスト |
 |---|---|---|---|---|
@@ -155,6 +158,10 @@
 | `np.ptp(a, axis=...)` | `a.ptp(axis: nil, keepdims: false)` | 遅延バッチ内で `max - min` を実行（配列出力時は待機なし）。 | `a.class`（`SFloat`, `UInt8`, `UInt16`, `Int32`）を維持。空配列／空軸は `GPU::ShapeError`（NumPy は `ValueError`）。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_reduction_ext_and_angle_tests`); `test/spinel/test/arithmetic_test.rb` |
 | `a.var(axis=..., ddof=0, keepdims=False)`, `a.std(...)` | `a.var(axis: nil, ddof: 0, keepdims: false)`, `a.std(...)` | 2 パス中心化（`mean((a - mean(a, keepdims: true))**2)`）により大きなオフセット値での桁落ちを防ぎ、配列出力時は遅延バッチに留まります。 | スカラは `Float`、配列は `GPU::SFloat`。空または `count - ddof <= 0` では警告なしで `NaN`（NumPy 2 は非ゼロ分散で `ddof >= count` のとき `inf` を返すことがあります）。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_reduction_ext_and_angle_tests`); `test/spinel/test/arithmetic_test.rb` |
 | `a.sum(axis=(0, 1), keepdims=True)` | `a.sum(axis: [0, 1], keepdims: true)`（`mean`/`max`/`min`/`prod`/`ptp`/`var`/`std` 全般。`argmax`/`argmin` は `keepdims:` 対応） | `keepdims: true` は最終パスで直接長さ 1 の次元を書き出すため余分なコピーなしで、`a - a.mean(axis: 1, keepdims: true)` のようにそのままブロードキャストできます。 | 複数軸 `axis: [...]` は負の軸・順不同・空配列 `[]` に対応し、重複軸は `ArgumentError`。`argmax` / `argmin` は NumPy 同様に単軸または `nil`。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_reduction_ext_and_angle_tests`); `test/spinel/test/arithmetic_test.rb` |
+| `np.median(a, axis=..., keepdims=...)` / `cp.median(...)` | `a.median(axis: nil, keepdims: false)` | GPU ソートベースの中央値計算。配列出力時は遅延バッチに留まります（読むまで待機なし）。 | スカラは `Float`、配列は `GPU::SFloat`。単一軸・複数軸 `axis: [...]`・`nil` に対応。`NaN` を伝播し、空配列／空軸は警告なしで `NaN`。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_parallel_primitives_tests`); `test/spinel/test/arithmetic_test.rb`, `test/spinel/test/errors_test.rb` |
+| `np.cumsum(a, axis=...)`, `np.cumprod(a, axis=...)` / `cp.cumsum`, `cp.cumprod` | `a.cumsum(axis: nil)`, `a.cumprod(axis: nil)` | 階層型 256 要素ブロックの GPU 包括的プレフィックススキャン（256 要素超は再帰的多段キャリー）を遅延バッチで実行。 | 2 のべき乗以外を含む任意長に対応。`axis: nil` は 1 次元に平坦化、整数 `axis:` は shape を維持。`SFloat` は `GPU::SFloat`、整数 dtype は `GPU::Int32`（32 ビットラップ）を返します。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_parallel_primitives_tests`); `test/spinel/test/arithmetic_test.rb`, `test/spinel/test/errors_test.rb` |
+| `np.sort(a, axis=-1)`, `np.argsort(a, axis=-1, kind='stable')` / `cp.sort`, `cp.argsort` | `a.sort(axis: -1)`, `a.argsort(axis: -1)` | ハイブリッド局所／大域 GPU バイトニックソート（長さ 512 以下は共有メモリ 1 ディスパッチ、512 超は大域＋局所マージ）を遅延バッチで実行。 | 安定ソート（同値は元インデックス順を保持）、`NaN` は末尾、任意長に対応。`sort` は `a.class` を維持、`argsort` は `GPU::Int32`。`axis: nil` は 1 次元に平坦化。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_parallel_primitives_tests`); `test/spinel/test/arithmetic_test.rb`, `test/spinel/test/errors_test.rb` |
+| `np.histogram(a, bins=10, range=None)` / `cp.histogram(...)` | `a.histogram(bins: 10, range: nil)` または `GPU.histogram(a, bins: 10, range: nil)` | `bins <= 1024` では 4 KiB 共有メモリ内のプライベートアトミック集計（超過時はグローバルアトミック）。範囲が既知なら `range: [lo, hi]` を渡すと min/max のホスト読み戻しを省けます。 | `[counts, edges]`（`[GPU::Int32 [bins], GPU::SFloat [bins + 1]]`）を返します。半開区間 `[e_i, e_{i+1})`・最終ビン閉区間 `[e_{k-1}, e_k]`、`NaN`/範囲外除外、同値レンジの `±0.5` 拡張、空配列の `[0, 1]` レンジまで NumPy 準拠。 | `mruby-gpu-narray`: `test/narray_test.rb` (`run_parallel_primitives_tests`); `test/spinel/test/arithmetic_test.rb`, `test/spinel/test/errors_test.rb` |
 | `np.unravel_index(i, a.shape)` | `GPU.unravel_index(i, a.shape)` | 取得済みインデックスへのホスト算術のみで低コスト。 | Integer の Array を返します（NumPy はタプル）。配列入力時は次元ごとの Array の組。範囲外は `IndexError`。 | `mruby-gpu-narray`: `test/narray_test.rb` (`reductions along an axis...`: `"unravel_index(22, [7, 6])"` 等) |
 | `np.unravel_index(np.argmax(r), r.shape)` | `GPU.unravel_index(r.argmax, r.shape)` | GPU 上で最大位置を求め、1 整数だけホストへ送ります。 | `argmax` および `unravel_index` と同じ注意点。 | `mruby-gpu-narray`: `test/narray_test.rb` (`reductions along an axis...`: `"unravel_index of it is its row and column"`) |
 
