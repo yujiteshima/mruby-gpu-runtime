@@ -33,8 +33,9 @@ extern "C" {
 #endif
 
 /* Opaque handles for a finished profile and a finished benchmark. */
-typedef struct gpu_core_profile gpu_core_profile;
-typedef struct gpu_core_bench   gpu_core_bench;
+typedef struct gpu_core_profile      gpu_core_profile;
+typedef struct gpu_core_bench        gpu_core_bench;
+typedef struct gpu_core_profile_diff gpu_core_profile_diff;
 
 /* Optional caller-location hook registered by a binding that has Ruby debug
  * frames (mruby). Writes "file:line" into `buf` (NUL-terminated) and returns
@@ -82,12 +83,109 @@ double      gpu_core_profile_measured_bandwidth(const gpu_core_profile *profile)
 const char *gpu_core_profile_table(gpu_core_profile *profile);
 const char *gpu_core_profile_trace(gpu_core_profile *profile);
 const char *gpu_core_profile_html(gpu_core_profile *profile);
+const char *gpu_core_profile_to_json(gpu_core_profile *profile);
 const char *gpu_core_profile_inspect(gpu_core_profile *profile);
 
-/* Write Chrome trace JSON or standalone HTML report to `path`. Returns 0 on
- * success, -1 on failure (GPU_CORE_IO with errno, or GPU_CORE_OUT_OF_MEMORY). */
+/* Write Chrome trace JSON, standalone HTML report, or JSON snapshot to `path`.
+ * Returns 0 on success, -1 on failure (GPU_CORE_IO with errno, or OOM). */
 long gpu_core_profile_write_trace(gpu_core_profile *profile, const char *path);
 long gpu_core_profile_write_html(gpu_core_profile *profile, const char *path);
+long gpu_core_profile_write_json(gpu_core_profile *profile, const char *path);
+
+/* Deserialize a profile snapshot from JSON string or file. Returns a new
+ * gpu_core_profile * (caller releases with gpu_core_profile_release), or
+ * NULL on error (GPU_CORE_ARGUMENT for invalid JSON/schema, GPU_CORE_IO for
+ * file errors, GPU_CORE_OUT_OF_MEMORY for allocation failures). */
+gpu_core_profile *gpu_core_profile_from_json(const char *json, size_t len);
+gpu_core_profile *gpu_core_profile_load_json(const char *path);
+
+/* ---- Diff comparison between two profiles (GPU::Profile.diff) ---- */
+
+gpu_core_profile_diff *gpu_core_profile_diff_create(const gpu_core_profile *before,
+                                                    const gpu_core_profile *after);
+void                   gpu_core_profile_diff_release(gpu_core_profile_diff *diff);
+const char            *gpu_core_profile_diff_table(gpu_core_profile_diff *diff);
+
+const char *gpu_core_diff_before_device(const gpu_core_profile_diff *d);
+const char *gpu_core_diff_after_device(const gpu_core_profile_diff *d);
+long        gpu_core_diff_before_clock_gpu(const gpu_core_profile_diff *d);
+long        gpu_core_diff_after_clock_gpu(const gpu_core_profile_diff *d);
+
+/* Metric kinds for summary timing getters: 0 = wall, 1 = gpu (dispatches), 2 = wait. */
+double gpu_core_diff_metric_before_us(const gpu_core_profile_diff *d, long metric);
+double gpu_core_diff_metric_after_us(const gpu_core_profile_diff *d, long metric);
+double gpu_core_diff_metric_delta_us(const gpu_core_profile_diff *d, long metric);
+long   gpu_core_diff_metric_has_delta_pct(const gpu_core_profile_diff *d, long metric);
+double gpu_core_diff_metric_delta_pct(const gpu_core_profile_diff *d, long metric);
+long   gpu_core_diff_metric_has_speedup(const gpu_core_profile_diff *d, long metric);
+double gpu_core_diff_metric_speedup(const gpu_core_profile_diff *d, long metric);
+
+/* Count summary fields: 0=dispatches, 1=waits, 2=transfers, 3=transfer_bytes, 4=fusion_suggestions. */
+int64_t gpu_core_diff_count_before(const gpu_core_profile_diff *d, long field);
+int64_t gpu_core_diff_count_after(const gpu_core_profile_diff *d, long field);
+int64_t gpu_core_diff_count_delta(const gpu_core_profile_diff *d, long field);
+
+/* Memory & pool diff fields:
+ * 0=peak_bytes, 1=peak_live_bytes, 2=allocs, 3=alloc_bytes,
+ * 4=pool_hits, 5=pool_misses, 6=gc_count. */
+int64_t gpu_core_diff_mem_before(const gpu_core_profile_diff *d, long field);
+int64_t gpu_core_diff_mem_after(const gpu_core_profile_diff *d, long field);
+int64_t gpu_core_diff_mem_delta(const gpu_core_profile_diff *d, long field);
+long    gpu_core_diff_mem_has_hit_rate_before(const gpu_core_profile_diff *d);
+double  gpu_core_diff_mem_hit_rate_before(const gpu_core_profile_diff *d);
+long    gpu_core_diff_mem_has_hit_rate_after(const gpu_core_profile_diff *d);
+double  gpu_core_diff_mem_hit_rate_after(const gpu_core_profile_diff *d);
+double  gpu_core_diff_gc_total_before_us(const gpu_core_profile_diff *d);
+double  gpu_core_diff_gc_total_after_us(const gpu_core_profile_diff *d);
+double  gpu_core_diff_gc_total_delta_us(const gpu_core_profile_diff *d);
+double  gpu_core_diff_gc_max_before_us(const gpu_core_profile_diff *d);
+double  gpu_core_diff_gc_max_after_us(const gpu_core_profile_diff *d);
+double  gpu_core_diff_gc_max_delta_us(const gpu_core_profile_diff *d);
+
+/* Aligned operations */
+long        gpu_core_diff_op_count(const gpu_core_profile_diff *d);
+const char *gpu_core_diff_op_label(const gpu_core_profile_diff *d, long i);
+const char *gpu_core_diff_op_status(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_op_before_count(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_op_after_count(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_op_delta_count(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_op_before_us(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_op_after_us(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_op_delta_us(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_op_has_delta_pct(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_op_delta_pct(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_op_has_speedup(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_op_speedup(const gpu_core_profile_diff *d, long i);
+int64_t     gpu_core_diff_op_before_bytes(const gpu_core_profile_diff *d, long i);
+int64_t     gpu_core_diff_op_after_bytes(const gpu_core_profile_diff *d, long i);
+int64_t     gpu_core_diff_op_delta_bytes(const gpu_core_profile_diff *d, long i);
+
+/* Aligned Ruby source lines */
+long        gpu_core_diff_source_count(const gpu_core_profile_diff *d);
+const char *gpu_core_diff_source_name(const gpu_core_profile_diff *d, long i);
+const char *gpu_core_diff_source_status(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_source_before_count(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_source_after_count(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_source_delta_count(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_source_before_us(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_source_after_us(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_source_delta_us(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_source_has_delta_pct(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_source_delta_pct(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_source_has_speedup(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_source_speedup(const gpu_core_profile_diff *d, long i);
+
+/* Aligned wait reasons */
+long        gpu_core_diff_wait_count(const gpu_core_profile_diff *d);
+const char *gpu_core_diff_wait_reason(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_wait_before_count(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_wait_after_count(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_wait_delta_count(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_wait_before_us(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_wait_after_us(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_wait_delta_us(const gpu_core_profile_diff *d, long i);
+long        gpu_core_diff_wait_has_delta_pct(const gpu_core_profile_diff *d, long i);
+double      gpu_core_diff_wait_delta_pct(const gpu_core_profile_diff *d, long i);
 
 /* Dispatches */
 long        gpu_core_profile_dispatch_count(const gpu_core_profile *profile);

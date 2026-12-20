@@ -59,6 +59,22 @@ ensure
   File.delete(hpath) if File.exist?(hpath)
 end
 
+puts "== write_json, load_json, and diff"
+jpath = "spinel_profile_snap_test.json"
+begin
+  ret = mem_prof.write_json(jpath)
+  puts ret == jpath
+  loaded = GPU::Profile.load_json(jpath)
+  puts loaded.memory[:allocs] == mem_prof.memory[:allocs]
+  puts loaded.memory[:peak_bytes] == mem_prof.memory[:peak_bytes]
+  d = GPU::Profile.diff(mem_prof, loaded)
+  puts d[:memory][:allocs][:delta] == 0
+  puts d[:memory][:peak_bytes][:delta] == 0
+  puts d.to_s == d[:table]
+ensure
+  File.delete(jpath) if File.exist?(jpath)
+end
+
 puts "== finalizer cleanup"
 prof = mem_prof = nil
 GC.start

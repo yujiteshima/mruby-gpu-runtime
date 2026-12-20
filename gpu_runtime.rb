@@ -172,9 +172,83 @@ module GPU
     ffi_func :gpu_core_profile_table,              [:ptr], :str
     ffi_func :gpu_core_profile_trace,              [:ptr], :str
     ffi_func :gpu_core_profile_html,               [:ptr], :str
+    ffi_func :gpu_core_profile_to_json,            [:ptr], :str
     ffi_func :gpu_core_profile_inspect,            [:ptr], :str
     ffi_func :gpu_core_profile_write_trace,        [:ptr, :str], :long
     ffi_func :gpu_core_profile_write_html,         [:ptr, :str], :long
+    ffi_func :gpu_core_profile_write_json,         [:ptr, :str], :long
+    ffi_func :gpu_core_profile_from_json,          [:str, :size_t], :ptr
+    ffi_func :gpu_core_profile_load_json,          [:str], :ptr
+
+    ffi_func :gpu_core_profile_diff_create,         [:ptr, :ptr], :ptr
+    ffi_func :gpu_core_profile_diff_release,        [:ptr], :void
+    ffi_func :gpu_core_profile_diff_table,          [:ptr], :str
+    ffi_func :gpu_core_diff_before_device,          [:ptr], :str
+    ffi_func :gpu_core_diff_after_device,           [:ptr], :str
+    ffi_func :gpu_core_diff_before_clock_gpu,       [:ptr], :long
+    ffi_func :gpu_core_diff_after_clock_gpu,        [:ptr], :long
+    ffi_func :gpu_core_diff_metric_before_us,       [:ptr, :long], :double
+    ffi_func :gpu_core_diff_metric_after_us,        [:ptr, :long], :double
+    ffi_func :gpu_core_diff_metric_delta_us,        [:ptr, :long], :double
+    ffi_func :gpu_core_diff_metric_has_delta_pct,   [:ptr, :long], :long
+    ffi_func :gpu_core_diff_metric_delta_pct,       [:ptr, :long], :double
+    ffi_func :gpu_core_diff_metric_has_speedup,     [:ptr, :long], :long
+    ffi_func :gpu_core_diff_metric_speedup,         [:ptr, :long], :double
+    ffi_func :gpu_core_diff_count_before,           [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_count_after,            [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_count_delta,            [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_mem_before,             [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_mem_after,              [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_mem_delta,              [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_mem_has_hit_rate_before, [:ptr], :long
+    ffi_func :gpu_core_diff_mem_hit_rate_before,    [:ptr], :double
+    ffi_func :gpu_core_diff_mem_has_hit_rate_after, [:ptr], :long
+    ffi_func :gpu_core_diff_mem_hit_rate_after,     [:ptr], :double
+    ffi_func :gpu_core_diff_gc_total_before_us,     [:ptr], :double
+    ffi_func :gpu_core_diff_gc_total_after_us,      [:ptr], :double
+    ffi_func :gpu_core_diff_gc_total_delta_us,      [:ptr], :double
+    ffi_func :gpu_core_diff_gc_max_before_us,       [:ptr], :double
+    ffi_func :gpu_core_diff_gc_max_after_us,        [:ptr], :double
+    ffi_func :gpu_core_diff_gc_max_delta_us,        [:ptr], :double
+    ffi_func :gpu_core_diff_op_count,               [:ptr], :long
+    ffi_func :gpu_core_diff_op_label,               [:ptr, :long], :str
+    ffi_func :gpu_core_diff_op_status,              [:ptr, :long], :str
+    ffi_func :gpu_core_diff_op_before_count,        [:ptr, :long], :long
+    ffi_func :gpu_core_diff_op_after_count,         [:ptr, :long], :long
+    ffi_func :gpu_core_diff_op_delta_count,         [:ptr, :long], :long
+    ffi_func :gpu_core_diff_op_before_us,           [:ptr, :long], :double
+    ffi_func :gpu_core_diff_op_after_us,            [:ptr, :long], :double
+    ffi_func :gpu_core_diff_op_delta_us,            [:ptr, :long], :double
+    ffi_func :gpu_core_diff_op_has_delta_pct,       [:ptr, :long], :long
+    ffi_func :gpu_core_diff_op_delta_pct,           [:ptr, :long], :double
+    ffi_func :gpu_core_diff_op_has_speedup,         [:ptr, :long], :long
+    ffi_func :gpu_core_diff_op_speedup,             [:ptr, :long], :double
+    ffi_func :gpu_core_diff_op_before_bytes,        [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_op_after_bytes,         [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_op_delta_bytes,         [:ptr, :long], :int64
+    ffi_func :gpu_core_diff_source_count,           [:ptr], :long
+    ffi_func :gpu_core_diff_source_name,            [:ptr, :long], :str
+    ffi_func :gpu_core_diff_source_status,          [:ptr, :long], :str
+    ffi_func :gpu_core_diff_source_before_count,    [:ptr, :long], :long
+    ffi_func :gpu_core_diff_source_after_count,     [:ptr, :long], :long
+    ffi_func :gpu_core_diff_source_delta_count,     [:ptr, :long], :long
+    ffi_func :gpu_core_diff_source_before_us,       [:ptr, :long], :double
+    ffi_func :gpu_core_diff_source_after_us,        [:ptr, :long], :double
+    ffi_func :gpu_core_diff_source_delta_us,        [:ptr, :long], :double
+    ffi_func :gpu_core_diff_source_has_delta_pct,   [:ptr, :long], :long
+    ffi_func :gpu_core_diff_source_delta_pct,       [:ptr, :long], :double
+    ffi_func :gpu_core_diff_source_has_speedup,     [:ptr, :long], :long
+    ffi_func :gpu_core_diff_source_speedup,         [:ptr, :long], :double
+    ffi_func :gpu_core_diff_wait_count,             [:ptr], :long
+    ffi_func :gpu_core_diff_wait_reason,            [:ptr, :long], :str
+    ffi_func :gpu_core_diff_wait_before_count,      [:ptr, :long], :long
+    ffi_func :gpu_core_diff_wait_after_count,       [:ptr, :long], :long
+    ffi_func :gpu_core_diff_wait_delta_count,       [:ptr, :long], :long
+    ffi_func :gpu_core_diff_wait_before_us,         [:ptr, :long], :double
+    ffi_func :gpu_core_diff_wait_after_us,          [:ptr, :long], :double
+    ffi_func :gpu_core_diff_wait_delta_us,          [:ptr, :long], :double
+    ffi_func :gpu_core_diff_wait_has_delta_pct,     [:ptr, :long], :long
+    ffi_func :gpu_core_diff_wait_delta_pct,         [:ptr, :long], :double
 
     ffi_func :gpu_core_profile_dispatch_count,               [:ptr], :long
     ffi_func :gpu_core_profile_dispatch_label,               [:ptr, :long], :str
@@ -580,6 +654,229 @@ module GPU
       ObjectSpace.define_finalizer(self, Profile.releaser(handle))
     end
 
+    def handle
+      @handle
+    end
+
+    def self.from_json(str)
+      if str.is_a?(String)
+        raise ArgumentError, "GPU::Profile.from_json: string contains null byte" if str.include?("\0")
+        h = GPU::Native.gpu_core_profile_from_json(str, str.bytesize)
+        GPU.raise_last if h == nil
+        Profile.wrap(h)
+      else
+        raise TypeError, "GPU::Profile.from_json expects a String, got #{str.class}"
+      end
+    end
+
+    def self.load_json(path)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        h = GPU::Native.gpu_core_profile_load_json(path)
+        GPU.raise_last if h == nil
+        Profile.wrap(h)
+      else
+        raise TypeError, "GPU::Profile.load_json expects a String, got #{path.class}"
+      end
+    end
+
+    def self.diff_metric_hash(dh, m)
+      {
+        before_us: GPU::Native.gpu_core_diff_metric_before_us(dh, m),
+        after_us: GPU::Native.gpu_core_diff_metric_after_us(dh, m),
+        delta_us: GPU::Native.gpu_core_diff_metric_delta_us(dh, m),
+        delta_pct: GPU::Native.gpu_core_diff_metric_has_delta_pct(dh, m) != 0 ?
+          GPU::Native.gpu_core_diff_metric_delta_pct(dh, m) : nil,
+        speedup: GPU::Native.gpu_core_diff_metric_has_speedup(dh, m) != 0 ?
+          GPU::Native.gpu_core_diff_metric_speedup(dh, m) : nil
+      }
+    end
+    private_class_method :diff_metric_hash
+
+    def self.diff_count_hash(before, after, delta)
+      { before: before, after: after, delta: delta }
+    end
+    private_class_method :diff_count_hash
+
+    def self.diff(before, after)
+      unless before.is_a?(Profile) && after.is_a?(Profile)
+        raise TypeError,
+              "GPU::Profile.diff expects two GPU::Profile objects, got #{before.class} and #{after.class}"
+      end
+      dh = GPU::Native.gpu_core_profile_diff_create(before.handle, after.handle)
+      GPU.raise_last if dh == nil
+      begin
+        table_str = GPU::Native.gpu_core_profile_diff_table(dh)
+        GPU.raise_last if table_str == nil
+
+        tr = diff_count_hash(
+          GPU::Native.gpu_core_diff_count_before(dh, 2),
+          GPU::Native.gpu_core_diff_count_after(dh, 2),
+          GPU::Native.gpu_core_diff_count_delta(dh, 2)
+        )
+        tr[:before_bytes] = GPU::Native.gpu_core_diff_count_before(dh, 3)
+        tr[:after_bytes] = GPU::Native.gpu_core_diff_count_after(dh, 3)
+        tr[:delta_bytes] = GPU::Native.gpu_core_diff_count_delta(dh, 3)
+
+        summary = {
+          before_device: GPU::Native.gpu_core_diff_before_device(dh),
+          after_device: GPU::Native.gpu_core_diff_after_device(dh),
+          before_clock: GPU::Native.gpu_core_diff_before_clock_gpu(dh) != 0 ? :gpu : :cpu,
+          after_clock: GPU::Native.gpu_core_diff_after_clock_gpu(dh) != 0 ? :gpu : :cpu,
+          wall_us: diff_metric_hash(dh, 0),
+          gpu_us: diff_metric_hash(dh, 1),
+          wait_us: diff_metric_hash(dh, 2),
+          dispatches: diff_count_hash(
+            GPU::Native.gpu_core_diff_count_before(dh, 0),
+            GPU::Native.gpu_core_diff_count_after(dh, 0),
+            GPU::Native.gpu_core_diff_count_delta(dh, 0)
+          ),
+          waits: diff_count_hash(
+            GPU::Native.gpu_core_diff_count_before(dh, 1),
+            GPU::Native.gpu_core_diff_count_after(dh, 1),
+            GPU::Native.gpu_core_diff_count_delta(dh, 1)
+          ),
+          transfers: tr,
+          fusion_suggestions: diff_count_hash(
+            GPU::Native.gpu_core_diff_count_before(dh, 4),
+            GPU::Native.gpu_core_diff_count_after(dh, 4),
+            GPU::Native.gpu_core_diff_count_delta(dh, 4)
+          )
+        }
+
+        hb = GPU::Native.gpu_core_diff_mem_has_hit_rate_before(dh) != 0
+        ha = GPU::Native.gpu_core_diff_mem_has_hit_rate_after(dh) != 0
+        rb = hb ? GPU::Native.gpu_core_diff_mem_hit_rate_before(dh) : nil
+        ra = ha ? GPU::Native.gpu_core_diff_mem_hit_rate_after(dh) : nil
+        mem = {
+          peak_bytes: diff_count_hash(
+            GPU::Native.gpu_core_diff_mem_before(dh, 0),
+            GPU::Native.gpu_core_diff_mem_after(dh, 0),
+            GPU::Native.gpu_core_diff_mem_delta(dh, 0)
+          ),
+          peak_live_bytes: diff_count_hash(
+            GPU::Native.gpu_core_diff_mem_before(dh, 1),
+            GPU::Native.gpu_core_diff_mem_after(dh, 1),
+            GPU::Native.gpu_core_diff_mem_delta(dh, 1)
+          ),
+          allocs: diff_count_hash(
+            GPU::Native.gpu_core_diff_mem_before(dh, 2),
+            GPU::Native.gpu_core_diff_mem_after(dh, 2),
+            GPU::Native.gpu_core_diff_mem_delta(dh, 2)
+          ),
+          alloc_bytes: diff_count_hash(
+            GPU::Native.gpu_core_diff_mem_before(dh, 3),
+            GPU::Native.gpu_core_diff_mem_after(dh, 3),
+            GPU::Native.gpu_core_diff_mem_delta(dh, 3)
+          ),
+          pool_hits: diff_count_hash(
+            GPU::Native.gpu_core_diff_mem_before(dh, 4),
+            GPU::Native.gpu_core_diff_mem_after(dh, 4),
+            GPU::Native.gpu_core_diff_mem_delta(dh, 4)
+          ),
+          pool_misses: diff_count_hash(
+            GPU::Native.gpu_core_diff_mem_before(dh, 5),
+            GPU::Native.gpu_core_diff_mem_after(dh, 5),
+            GPU::Native.gpu_core_diff_mem_delta(dh, 5)
+          ),
+          gc_count: diff_count_hash(
+            GPU::Native.gpu_core_diff_mem_before(dh, 6),
+            GPU::Native.gpu_core_diff_mem_after(dh, 6),
+            GPU::Native.gpu_core_diff_mem_delta(dh, 6)
+          ),
+          pool_hit_rate: {
+            before: rb,
+            after: ra,
+            delta: (hb && ha) ? (ra - rb) : nil
+          },
+          gc_total_us: {
+            before_us: GPU::Native.gpu_core_diff_gc_total_before_us(dh),
+            after_us: GPU::Native.gpu_core_diff_gc_total_after_us(dh),
+            delta_us: GPU::Native.gpu_core_diff_gc_total_delta_us(dh)
+          },
+          gc_max_us: {
+            before_us: GPU::Native.gpu_core_diff_gc_max_before_us(dh),
+            after_us: GPU::Native.gpu_core_diff_gc_max_after_us(dh),
+            delta_us: GPU::Native.gpu_core_diff_gc_max_delta_us(dh)
+          }
+        }
+
+        nops = GPU::Native.gpu_core_diff_op_count(dh)
+        ops = []
+        i = 0
+        while i < nops
+          ops << {
+            label: GPU::Native.gpu_core_diff_op_label(dh, i),
+            status: GPU::Native.gpu_core_diff_op_status(dh, i).to_sym,
+            before_count: GPU::Native.gpu_core_diff_op_before_count(dh, i),
+            after_count: GPU::Native.gpu_core_diff_op_after_count(dh, i),
+            delta_count: GPU::Native.gpu_core_diff_op_delta_count(dh, i),
+            before_us: GPU::Native.gpu_core_diff_op_before_us(dh, i),
+            after_us: GPU::Native.gpu_core_diff_op_after_us(dh, i),
+            delta_us: GPU::Native.gpu_core_diff_op_delta_us(dh, i),
+            delta_pct: GPU::Native.gpu_core_diff_op_has_delta_pct(dh, i) != 0 ?
+              GPU::Native.gpu_core_diff_op_delta_pct(dh, i) : nil,
+            speedup: GPU::Native.gpu_core_diff_op_has_speedup(dh, i) != 0 ?
+              GPU::Native.gpu_core_diff_op_speedup(dh, i) : nil,
+            before_bytes: GPU::Native.gpu_core_diff_op_before_bytes(dh, i),
+            after_bytes: GPU::Native.gpu_core_diff_op_after_bytes(dh, i),
+            delta_bytes: GPU::Native.gpu_core_diff_op_delta_bytes(dh, i)
+          }
+          i += 1
+        end
+
+        nsrcs = GPU::Native.gpu_core_diff_source_count(dh)
+        srcs = []
+        i = 0
+        while i < nsrcs
+          srcs << {
+            source: GPU::Native.gpu_core_diff_source_name(dh, i),
+            status: GPU::Native.gpu_core_diff_source_status(dh, i).to_sym,
+            before_count: GPU::Native.gpu_core_diff_source_before_count(dh, i),
+            after_count: GPU::Native.gpu_core_diff_source_after_count(dh, i),
+            delta_count: GPU::Native.gpu_core_diff_source_delta_count(dh, i),
+            before_us: GPU::Native.gpu_core_diff_source_before_us(dh, i),
+            after_us: GPU::Native.gpu_core_diff_source_after_us(dh, i),
+            delta_us: GPU::Native.gpu_core_diff_source_delta_us(dh, i),
+            delta_pct: GPU::Native.gpu_core_diff_source_has_delta_pct(dh, i) != 0 ?
+              GPU::Native.gpu_core_diff_source_delta_pct(dh, i) : nil,
+            speedup: GPU::Native.gpu_core_diff_source_has_speedup(dh, i) != 0 ?
+              GPU::Native.gpu_core_diff_source_speedup(dh, i) : nil
+          }
+          i += 1
+        end
+
+        nw = GPU::Native.gpu_core_diff_wait_count(dh)
+        waits = []
+        i = 0
+        while i < nw
+          waits << {
+            reason: GPU::Native.gpu_core_diff_wait_reason(dh, i).to_sym,
+            before_count: GPU::Native.gpu_core_diff_wait_before_count(dh, i),
+            after_count: GPU::Native.gpu_core_diff_wait_after_count(dh, i),
+            delta_count: GPU::Native.gpu_core_diff_wait_delta_count(dh, i),
+            before_us: GPU::Native.gpu_core_diff_wait_before_us(dh, i),
+            after_us: GPU::Native.gpu_core_diff_wait_after_us(dh, i),
+            delta_us: GPU::Native.gpu_core_diff_wait_delta_us(dh, i),
+            delta_pct: GPU::Native.gpu_core_diff_wait_has_delta_pct(dh, i) != 0 ?
+              GPU::Native.gpu_core_diff_wait_delta_pct(dh, i) : nil
+          }
+          i += 1
+        end
+
+        res = BenchmarkResult.new(table_str)
+        res[:summary] = summary
+        res[:memory] = mem
+        res[:operations] = ops
+        res[:sources] = srcs
+        res[:waits] = waits
+        res[:table] = table_str
+        res
+      ensure
+        GPU::Native.gpu_core_profile_diff_release(dh)
+      end
+    end
+
     def dispatches
       count = GPU::Native.gpu_core_profile_dispatch_count(@handle)
       ary = []
@@ -732,12 +1029,13 @@ module GPU
     end
 
     def write_trace(path)
-      unless path.is_a?(String)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        GPU.raise_last if GPU::Native.gpu_core_profile_write_trace(@handle, path) != 0
+        path
+      else
         raise TypeError, "GPU::Profile#write_trace expects a String, got #{path.class}"
       end
-      raise ArgumentError, "string contains null byte" if path.include?("\0")
-      GPU.raise_last if GPU::Native.gpu_core_profile_write_trace(@handle, path) != 0
-      path
     end
 
     def html
@@ -747,12 +1045,29 @@ module GPU
     end
 
     def write_html(path)
-      unless path.is_a?(String)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        GPU.raise_last if GPU::Native.gpu_core_profile_write_html(@handle, path) != 0
+        path
+      else
         raise TypeError, "GPU::Profile#write_html expects a String, got #{path.class}"
       end
-      raise ArgumentError, "string contains null byte" if path.include?("\0")
-      GPU.raise_last if GPU::Native.gpu_core_profile_write_html(@handle, path) != 0
-      path
+    end
+
+    def to_json
+      s = GPU::Native.gpu_core_profile_to_json(@handle)
+      GPU.raise_last if s == nil
+      s
+    end
+
+    def write_json(path)
+      if path.is_a?(String)
+        raise ArgumentError, "string contains null byte" if path.include?("\0")
+        GPU.raise_last if GPU::Native.gpu_core_profile_write_json(@handle, path) != 0
+        path
+      else
+        raise TypeError, "GPU::Profile#write_json expects a String, got #{path.class}"
+      end
     end
 
     def roofline

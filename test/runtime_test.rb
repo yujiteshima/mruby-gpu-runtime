@@ -561,6 +561,129 @@ if Object.const_defined?(:File)
   end
 end
 
+# -- profiler #47: JSON snapshot export/load and GPU::Profile.diff --
+empty_json = empty.to_json
+assert_true("#to_json exports valid snapshot JSON with schema mruby-gpu-profile/1",
+            empty_json.is_a?(String) && empty_json.include?('"schema":"mruby-gpu-profile/1"') &&
+              MiniJSON.parse(empty_json)["schema"] == "mruby-gpu-profile/1")
+reloaded_empty = GPU::Profile.from_json(empty_json)
+assert_true("GPU::Profile.from_json round-trips an empty profile",
+            reloaded_empty.is_a?(GPU::Profile) &&
+              reloaded_empty.clock == empty.clock &&
+              reloaded_empty.dispatches == [] &&
+              reloaded_empty.waits == [] &&
+              reloaded_empty.transfers == [] &&
+              reloaded_empty.table == empty.table &&
+              near?(reloaded_empty.time_us, empty.time_us))
+assert_raise_with("from_json with non-String -> TypeError", TypeError, "Integer") { GPU::Profile.from_json(123) }
+assert_raise_with("load_json with non-String -> TypeError", TypeError, "Integer") { GPU::Profile.load_json(123) }
+assert_raise_with("from_json with invalid JSON -> ArgumentError", ArgumentError, "from_json") { GPU::Profile.from_json("{bad") }
+assert_raise_with("from_json without schema -> ArgumentError", ArgumentError, "schema") { GPU::Profile.from_json("{}") }
+assert_raise_with("from_json with wrong schema -> ArgumentError", ArgumentError, "schema") do
+  GPU::Profile.from_json('{"schema":"other/99"}')
+end
+assert_raise_with("from_json with trailing garbage -> ArgumentError", ArgumentError, "trailing") do
+  GPU::Profile.from_json('{"schema":"mruby-gpu-profile/1"} []')
+end
+assert_raise_with("write_json to invalid path -> error naming path", StandardError,
+                  "/no/such/dir/snap.json") { empty.write_json("/no/such/dir/snap.json") }
+assert_raise_with("load_json from missing path -> error naming path", StandardError,
+                  "/no/such/dir/snap.json") { GPU::Profile.load_json("/no/such/dir/snap.json") }
+if Object.const_defined?(:File)
+  jpath = File.join(File.dirname(__FILE__), "snapshot_test.json")
+  begin
+    assert_true("#write_json and GPU::Profile.load_json round-trip through a file",
+                empty.write_json(jpath) == jpath &&
+                  GPU::Profile.load_json(jpath).to_json == empty_json)
+  ensure
+    File.delete(jpath) rescue nil
+  end
+end
+
+# Deterministic cross-device optimization diff via JSON snapshots.
+snap_before_json = '{"schema":"mruby-gpu-profile/1","device":"Raspberry Pi 5 V3D","clock":"gpu","asked_timestamps":true,' \
+  '"duration_ns":2000000,"timestamp_period_ns":1.0,"timestamp_valid_bits":64,"lost":0,' \
+  '"measured_bandwidth_gb_s":10.0,"measured_bandwidth_clock":"gpu",' \
+  '"dispatches":[' \
+    '{"label":"axpy","source":"app.rb:10","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":262144,"record_start_ns":1000,"record_end_ns":2000,"start_ns":100000,"end_ns":500000},' \
+    '{"label":"axpy","source":"app.rb:10","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":262144,"record_start_ns":2000,"record_end_ns":3000,"start_ns":500000,"end_ns":900000},' \
+    '{"label":"inc","source":"app.rb:11","batch":1,"clock":"gpu","groups":[64,1,1],"bytes":131072,"record_start_ns":950000,"record_end_ns":951000,"start_ns":1000000,"end_ns":1200000}' \
+  '],"waits":[' \
+    '{"reason":"buffer","dispatches":2,"start_ns":50000,"end_ns":920000,"gpu_ns":800000,"failed":false},' \
+    '{"reason":"memory","dispatches":1,"start_ns":960000,"end_ns":1250000,"gpu_ns":200000,"failed":false}' \
+  '],"transfers":[{"bytes":131072,"start_ns":1300000,"end_ns":1400000}],' \
+  '"fusion_suggestions":[{"start":0,"count":2,"batch":0,"elements":16384,"bytes":65536,"time_ns":800000}],' \
+  '"memory":{"start_live_bytes":0,"start_pool_bytes":0,"end_live_bytes":262144,"end_pool_bytes":0,' \
+    '"events":[' \
+      '{"time_ns":500,"kind":"alloc_miss","size":131072,"allocated":131072,"live_bytes":131072,"pool_bytes":0,"source":"app.rb:10"},' \
+      '{"time_ns":600,"kind":"alloc_miss","size":131072,"allocated":131072,"live_bytes":262144,"pool_bytes":0,"source":"app.rb:11"}' \
+    '],"gc_events":[' \
+      '{"reason":"threshold","start_ns":930000,"end_ns":950000,"bytes_before":262144,"bytes_after":131072,"graveyard_bytes":0,"buffers_before":2,"buffers_after":1}' \
+    ']},"counters":{"supported":false,"reason":"none","counters":[]}}'
+snap_after_json = '{"schema":"mruby-gpu-profile/1","device":"Apple M6","clock":"gpu","asked_timestamps":true,' \
+  '"duration_ns":800000,"timestamp_period_ns":1.0,"timestamp_valid_bits":64,"lost":0,' \
+  '"measured_bandwidth_gb_s":100.0,"measured_bandwidth_clock":"gpu",' \
+  '"dispatches":[' \
+    '{"label":"axpy","source":"app.rb:10","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":262144,"record_start_ns":1000,"record_end_ns":2000,"start_ns":100000,"end_ns":300000},' \
+    '{"label":"fuse","source":"app.rb:20","batch":0,"clock":"gpu","groups":[64,1,1],"bytes":131072,"record_start_ns":2000,"record_end_ns":3000,"start_ns":300000,"end_ns":350000}' \
+  '],"waits":[' \
+    '{"reason":"buffer","dispatches":2,"start_ns":50000,"end_ns":400000,"gpu_ns":250000,"failed":false}' \
+  '],"transfers":[{"bytes":65536,"start_ns":410000,"end_ns":430000}],' \
+  '"fusion_suggestions":[],' \
+  '"memory":{"start_live_bytes":0,"start_pool_bytes":131072,"end_live_bytes":131072,"end_pool_bytes":0,' \
+    '"events":[' \
+      '{"time_ns":500,"kind":"alloc_hit","size":131072,"allocated":131072,"live_bytes":131072,"pool_bytes":0,"source":"app.rb:10"}' \
+    '],"gc_events":[]},"counters":{"supported":false,"reason":"none","counters":[]}}'
+
+sb_prof = GPU::Profile.from_json(snap_before_json)
+sa_prof = GPU::Profile.from_json(snap_after_json)
+assert_raise_with("GPU::Profile.diff with non-Profile -> TypeError", TypeError, "GPU::Profile") do
+  GPU::Profile.diff("bad", sa_prof)
+end
+d_cmp = GPU::Profile.diff(sb_prof, sa_prof)
+assert_true("GPU::Profile.diff returns a structured Hash with formatted #to_s",
+            d_cmp.is_a?(Hash) && d_cmp.to_s == d_cmp[:table] &&
+              d_cmp[:summary][:before_device] == "Raspberry Pi 5 V3D" &&
+              d_cmp[:summary][:after_device] == "Apple M6" &&
+              near?(d_cmp[:summary][:wall_us][:delta_us], -1200.0) &&
+              near?(d_cmp[:summary][:wall_us][:delta_pct], -60.0) &&
+              near?(d_cmp[:summary][:wall_us][:speedup], 2.5) &&
+              near?(d_cmp[:summary][:gpu_us][:delta_us], -750.0) &&
+              near?(d_cmp[:summary][:gpu_us][:delta_pct], -75.0) &&
+              near?(d_cmp[:summary][:gpu_us][:speedup], 4.0) &&
+              d_cmp[:summary][:dispatches] == { before: 3, after: 2, delta: -1 } &&
+              d_cmp[:summary][:waits] == { before: 2, after: 1, delta: -1 } &&
+              d_cmp[:summary][:fusion_suggestions] == { before: 1, after: 0, delta: -1 },
+            d_cmp[:summary].inspect)
+assert_true("GPU::Profile.diff aligns operations as faster, removed, and added",
+            d_cmp[:operations].map { |o| [o[:label], o[:status], o[:delta_count]] } ==
+              [["axpy", :faster, -1], ["inc", :removed, -1], ["fuse", :added, 1]],
+            d_cmp[:operations].inspect)
+assert_true("GPU::Profile.diff aligns Ruby source lines across profiles",
+            d_cmp[:sources].map { |s| [s[:source], s[:status]] } ==
+              [["app.rb:10", :faster], ["app.rb:11", :removed], ["app.rb:20", :added]],
+            d_cmp[:sources].inspect)
+assert_true("GPU::Profile.diff reports memory, pool hit rate, and GC deltas",
+            d_cmp[:memory][:peak_bytes] == { before: 262144, after: 131072, delta: -131072 } &&
+              d_cmp[:memory][:gc_count] == { before: 1, after: 0, delta: -1 } &&
+              near?(d_cmp[:memory][:pool_hit_rate][:before], 0.0) &&
+              near?(d_cmp[:memory][:pool_hit_rate][:after], 1.0) &&
+              near?(d_cmp[:memory][:pool_hit_rate][:delta], 1.0),
+            d_cmp[:memory].inspect)
+assert_true("GPU::Profile.diff text table shows cross-device note, ops, source lines, and memory",
+            d_cmp.to_s.include?("GPU::Profile.diff") &&
+              d_cmp.to_s.include?("different devices") &&
+              d_cmp.to_s.include?("axpy") && d_cmp.to_s.include?("fuse") &&
+              d_cmp.to_s.include?("app.rb:10") && d_cmp.to_s.include?("pool hit rate"),
+            d_cmp.to_s)
+d_same = GPU::Profile.diff(sb_prof, sb_prof)
+assert_true("self-diff reports zero deltas and :unchanged statuses",
+            near?(d_same[:summary][:wall_us][:delta_us], 0.0) &&
+              near?(d_same[:summary][:gpu_us][:delta_us], 0.0) &&
+              d_same[:operations].all? { |o| o[:status] == :unchanged && o[:delta_count] == 0 } &&
+              d_same[:sources].all? { |s| s[:status] == :unchanged && s[:delta_count] == 0 },
+            d_same[:summary].inspect)
+
 # ---- buffer memory: GPU.memory, GPU.gc_threshold=, GPU.memory_limit=, GPU.pool_limit= ----
 mem = GPU.memory
 puts "memory: #{mem.inspect}"
@@ -1676,11 +1799,28 @@ if Object.const_defined?(:GPURuntimeTest)
               parsed_html_json ? parsed_html_json["dispatches"].inspect : "parse failed")
   if Object.const_defined?(:File)
     hp = File.join(File.dirname(__FILE__), "rich_report_test.html")
+    jp = File.join(File.dirname(__FILE__), "rich_snapshot_test.json")
     begin
       assert_true("#write_html saves the rich report identically to #html",
                   html_prof.write_html(hp) == hp && File.read(hp) == rep_html)
+      assert_true("#write_json and load_json round-trip a rich profile with special characters and roofline",
+                  html_prof.write_json(jp) == jp && begin
+                    rt = GPU::Profile.load_json(jp)
+                    rt.dispatches.size == html_prof.dispatches.size &&
+                      rt.dispatches[0][:label] == esc_label &&
+                      rt.dispatches[0][:source] == html_prof.dispatches[0][:source] &&
+                      rt.dispatches[0][:bytes] == html_prof.dispatches[0][:bytes] &&
+                      rt.dispatches[0][:bottleneck] == html_prof.dispatches[0][:bottleneck] &&
+                      rt.fusion_suggestions.size == html_prof.fusion_suggestions.size &&
+                      rt.waits.size == html_prof.waits.size &&
+                      rt.transfers.size == html_prof.transfers.size &&
+                      rt.roofline[:summary] == html_prof.roofline[:summary] &&
+                      rt.html.include?("Fusion Group #0") &&
+                      GPU::Profile.diff(html_prof, rt)[:summary][:dispatches][:delta] == 0
+                  end)
     ensure
       File.delete(hp) rescue nil
+      File.delete(jp) rescue nil
     end
   end
   html_prof = nil
