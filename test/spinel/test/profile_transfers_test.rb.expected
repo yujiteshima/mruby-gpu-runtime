@@ -1,0 +1,13 @@
+== transfers inside GPU.profile
+3
+2
+64
+64
+true
+true
+true
+== write_trace
+true
+true
+== finalizer cleanup
+false

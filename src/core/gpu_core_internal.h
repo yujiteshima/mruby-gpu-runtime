@@ -405,12 +405,15 @@ typedef struct gpu_core_profiler {
   void (*shutdown)(void);
 } gpu_core_profiler;
 
-/* Register the hooks, or none with NULL. None also clears gpu_profiling, and
- * so does a table with a hook missing, which counts as none. */
+/* Register the hooks, or restore the core profiler with NULL. */
 void gpu_core_set_profiler(const gpu_core_profiler *profiler);
 
-/* The hooks registered, or with none, hooks that do nothing: never NULL, so
- * the core never calls through NULL, whatever gpu_profiling says. */
+/* The built-in core profiler hooks (gpu_profile_core.c), active by default
+ * for mruby, Spinel, and plain-C callers alike. */
+extern const gpu_core_profiler gpu_profile_core_hooks;
+
+/* The hooks registered: never NULL, so the core never calls through NULL,
+ * whatever gpu_profiling says. */
 extern const gpu_core_profiler *gpu_profiler;
 extern int gpu_profiling;                       /* a profile runs; set by the profiler */
 

@@ -49,11 +49,15 @@ static const gpu_core_profiler no_profiler = {
   no_batch_begin, no_batch_full, no_dispatch, no_batch_done, no_transfer, no_shutdown,
 };
 
-const gpu_core_profiler *gpu_profiler = &no_profiler;
+const gpu_core_profiler *gpu_profiler = &gpu_profile_core_hooks;
 int gpu_profiling = 0;
 
 void gpu_core_set_profiler(const gpu_core_profiler *profiler) {
-  if (!profiler || !profiler->batch_begin || !profiler->batch_full || !profiler->dispatch ||
+  if (!profiler) {
+    gpu_profiler = &gpu_profile_core_hooks;
+    return;
+  }
+  if (!profiler->batch_begin || !profiler->batch_full || !profiler->dispatch ||
       !profiler->batch_done || !profiler->transfer || !profiler->shutdown) {
     profiler = &no_profiler;
     gpu_profiling = 0;
