@@ -1,38 +1,36 @@
 /* gpu_profile_core.c -- plain-C profiler core for mruby, Spinel, and C callers.
  *
  * Implements timestamp-query dispatch timing, wait and host-transfer
- * recording, element-wise fusion suggestions, device copy bandwidth probing,
+ * recording, element-wise fusion suggestions, memory/GC spike diagnostics,
+ * automatic roofline classification, device copy bandwidth probing,
  * VK_KHR_performance_query inspection, benchmarking, text table formatting,
- * and Chrome trace JSON export without any mruby or Spinel dependency
- * (docs/spinel.md, step 7).
+ * and Chrome trace JSON export without any mruby or Spinel dependency.
  *
  * Core rules (gpu_core.h):
  *  - No mruby header, no Spinel header, no <math.h> (-lm is not linked).
  *  - Errors are recorded via gpu_core_fail() / gpu_fail_vk() and returned
  *    as -1 or NULL.
  */
-#include "gpu_core_internal.h"
-#include "gpu_profile_core.h"
+#include "gpu_profile_internal.h"
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define NOT_RUN UINT32_MAX
-#define PROF_MAX_BUF_IDS 8
-#define LABEL_MAX 40
+#define NOT_RUN PROF_NOT_RUN
+#define LABEL_MAX PROF_LABEL_MAX
 
 /* ---- Math helpers without <math.h> (no -lm link requirement) ---- */
 
-static int prof_isfinite(double x) {
+int gpu_prof_isfinite(double x) {
   uint64_t bits = 0;
   memcpy(&bits, &x, sizeof(bits));
   return ((bits >> 52) & 0x7ffu) != 0x7ffu;
 }
 
 static double prof_sqrt(double x) {
-  if (!(x > 0.0) || !prof_isfinite(x)) return 0.0;
+  if (!(x > 0.0) || !gpu_prof_isfinite(x)) return 0.0;
   uint64_t bits = 0;
   memcpy(&bits, &x, sizeof(bits));
   bits = (bits >> 1) + (UINT64_C(0x3ff0000000000000) >> 1);
@@ -46,14 +44,7 @@ static double prof_sqrt(double x) {
 
 /* ---- Dynamic string builder ---- */
 
-typedef struct {
-  char  *data;
-  size_t len;
-  size_t cap;
-  int    oom;
-} ProfStrBuf;
-
-static void sb_init(ProfStrBuf *sb, size_t initial_cap) {
+void gpu_prof_sb_init(ProfStrBuf *sb, size_t initial_cap) {
   memset(sb, 0, sizeof(*sb));
   if (initial_cap < 64) initial_cap = 64;
   sb->data = malloc(initial_cap);
@@ -88,20 +79,19 @@ static int sb_reserve(ProfStrBuf *sb, size_t extra) {
   return 1;
 }
 
-static void sb_cat(ProfStrBuf *sb, const char *s, size_t n) {
+void gpu_prof_sb_cat(ProfStrBuf *sb, const char *s, size_t n) {
   if (n == 0 || !sb_reserve(sb, n)) return;
   memcpy(sb->data + sb->len, s, n);
   sb->len += n;
   sb->data[sb->len] = '\0';
 }
 
-static void sb_cat_cstr(ProfStrBuf *sb, const char *s) {
+void gpu_prof_sb_cat_cstr(ProfStrBuf *sb, const char *s) {
   if (!s) return;
-  sb_cat(sb, s, strlen(s));
+  gpu_prof_sb_cat(sb, s, strlen(s));
 }
 
-static void sb_catf(ProfStrBuf *sb, const char *fmt, ...) GPU_CORE_PRINTF(2, 3);
-static void sb_catf(ProfStrBuf *sb, const char *fmt, ...) {
+void gpu_prof_sb_catf(ProfStrBuf *sb, const char *fmt, ...) {
   if (sb->oom) return;
   va_list ap, ap2;
   va_start(ap, fmt);
@@ -121,7 +111,7 @@ static void sb_catf(ProfStrBuf *sb, const char *fmt, ...) {
   sb->len += (size_t)n;
 }
 
-static char *sb_finish(ProfStrBuf *sb) {
+char *gpu_prof_sb_finish(ProfStrBuf *sb) {
   if (sb->oom) {
     free(sb->data);
     sb->data = NULL;
@@ -134,63 +124,19 @@ static char *sb_finish(ProfStrBuf *sb) {
   return out;
 }
 
-/* ---- Internal log types ---- */
+#define sb_init     gpu_prof_sb_init
+#define sb_cat      gpu_prof_sb_cat
+#define sb_cat_cstr gpu_prof_sb_cat_cstr
+#define sb_catf     gpu_prof_sb_catf
+#define sb_finish   gpu_prof_sb_finish
+
+/* ---- Global profiler state ---- */
 
 typedef struct {
-  uint32_t label;          /* index into labels; NOT_RUN if lost */
-  uint32_t source;         /* index into sources ("file:line"); NOT_RUN if unknown */
-  uint32_t batch;          /* index of batch it ran in; NOT_RUN until then */
-  uint32_t query;          /* timestamp written after it; 0 = none */
-  uint32_t groups[3];
-  uint64_t record_start;   /* host ns: while dispatch recorded it */
-  uint64_t record_end;
-  uint64_t start, end;     /* host-axis ns, once its batch has run */
-  uint64_t bytes;          /* sum of logical sizes of distinct bound buffers */
-  uint64_t elem_count;     /* common storage buffer element count, or 0 */
-  uint64_t elem_bytes;     /* common storage buffer byte size, or 0 */
-  uint64_t buf_ids[PROF_MAX_BUF_IDS];
-  uint32_t nbuf_ids;
-  uint8_t  same_size;
-  uint8_t  buf_ids_trunc;
-  uint8_t  gpu;
-} ProfDispatch;
-
-typedef struct {
-  GpuFlushReason reason;
-  uint32_t dispatches;
-  uint64_t start, end;     /* host ns: the wait */
-  uint64_t gpu_ns;         /* batch on the GPU, from timestamps; when gpu */
-  uint8_t  gpu;
-  uint8_t  failed;
-} ProfBatch;
-
-typedef struct {
-  uint64_t bytes;
-  uint64_t start, end;     /* host ns: from map to unmap */
-} ProfTransfer;
-
-typedef struct {
-  uint32_t index;
-  char    *name;
-  char    *category;
-  char    *description;
-  const char *unit;
-  const char *scope;
-  const char *storage;
-} ProfCounterInfo;
-
-typedef struct {
-  uint32_t start;
-  uint32_t count;
-  uint32_t batch;
-  uint64_t elements;
-  uint64_t bytes;
-  uint64_t time_ns;
-} FusionRun;
-
-typedef struct {
-  uint32_t d0, b0, t0;
+  uint32_t d0, b0, t0, m0, g0;
   uint64_t start;
+  uint64_t start_live;
+  uint64_t start_pool;
 } ProfMark;
 
 typedef struct {
@@ -224,32 +170,6 @@ struct gpu_core_bench {
   char      *text;
 };
 
-struct gpu_core_profile {
-  ProfDispatch    *d; uint32_t nd;
-  ProfBatch       *b; uint32_t nb;
-  ProfTransfer    *t; uint32_t nt;
-  char           **l; uint32_t nl;
-  char           **src; uint32_t nsrc;
-  FusionRun       *f; uint32_t nf;
-  uint64_t start, end;
-  int      timestamps;
-  int      asked;
-  float    period;
-  uint32_t valid_bits;
-  uint64_t lost;
-  int      bw_valid;
-  double   bw_gb_s;
-  int      bw_gpu;
-  int              counters_supported;
-  char            *counters_reason;
-  ProfCounterInfo *counters;
-  uint32_t         ncounters;
-  char device[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
-  char *table_cache;
-  char *trace_cache;
-  char *inspect_cache;
-};
-
 static struct {
   ProfMark *marks;
   uint32_t  depth;
@@ -265,6 +185,8 @@ static struct {
   ProfDispatch *d; uint32_t nd, cd;
   ProfBatch    *b; uint32_t nb, cb;
   ProfTransfer *t; uint32_t nt, ct;
+  ProfMemEvent *m; uint32_t nm, cm;
+  ProfGcEvent  *g; uint32_t ng, cg;
   char        **l; uint32_t nl, cl;
   char       **src; uint32_t nsrc, csrc;
   uint64_t lost;
@@ -402,9 +324,10 @@ static int grow(void **p, uint32_t *cap, size_t elem) {
 static void log_clear(void) {
   for (uint32_t i = 0; i < P.nl; i++) free(P.l[i]);
   for (uint32_t i = 0; i < P.nsrc; i++) free(P.src[i]);
-  free(P.d); free(P.b); free(P.t); free(P.l); free(P.src);
-  P.d = NULL; P.b = NULL; P.t = NULL; P.l = NULL; P.src = NULL;
-  P.nd = P.cd = P.nb = P.cb = P.nt = P.ct = P.nl = P.cl = P.nsrc = P.csrc = 0;
+  free(P.d); free(P.b); free(P.t); free(P.m); free(P.g); free(P.l); free(P.src);
+  P.d = NULL; P.b = NULL; P.t = NULL; P.m = NULL; P.g = NULL; P.l = NULL; P.src = NULL;
+  P.nd = P.cd = P.nb = P.cb = P.nt = P.ct = P.nm = P.cm = P.ng = P.cg = 0;
+  P.nl = P.cl = P.nsrc = P.csrc = 0;
   P.lost = 0;
   P.batch_first = 0;
   P.batch_queries = 0;
@@ -439,6 +362,10 @@ static int64_t clamp_i64(uint64_t v) {
   return v > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)v;
 }
 
+static uint64_t add_sat_u64(uint64_t a, uint64_t b) {
+  return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
 /* ---- Element-wise fusion heuristic ---- */
 
 static int elemwise_label(const char *label) {
@@ -466,16 +393,12 @@ static int buf_seen(GpuBuffer **bufs, uint32_t count, const GpuBuffer *target) {
   return 0;
 }
 
-static uint64_t add_sat_u64(uint64_t a, uint64_t b) {
-  return b > UINT64_MAX - a ? UINT64_MAX : a + b;
-}
-
 /* ---- Timestamp math ---- */
 
 static int ticks_ns(uint64_t ticks, float period, uint64_t *out) {
   const double two64 = 18446744073709551616.0;
   const double ns = (double)ticks * (double)period + 0.5;
-  if (!(period > 0.0f) || !prof_isfinite(ns) || !(ns >= 0.0) || ns >= two64) return 0;
+  if (!(period > 0.0f) || !gpu_prof_isfinite(ns) || !(ns >= 0.0) || ns >= two64) return 0;
   *out = (uint64_t)ns;
   return 1;
 }
@@ -638,7 +561,60 @@ static void ensure_counters_queried(void) {
 #endif
 }
 
-/* ---- Hooks called by gpu_vulkan.c and gpu_buffer.c ---- */
+/* ---- Memory & GC hooks called by gpu_buffer.c ---- */
+
+void gpu_profile_core_alloc(uint64_t size, uint64_t allocated, int from_pool,
+                            uint64_t live_bytes, uint64_t pool_bytes) {
+  if (!ROOM(P.m, P.nm, P.cm)) {
+    P.lost++;
+    return;
+  }
+  ProfMemEvent *e = &P.m[P.nm++];
+  e->time_ns = gpu_profile_now();
+  e->size = size;
+  e->allocated = allocated;
+  e->live_bytes = live_bytes;
+  e->pool_bytes = pool_bytes;
+  e->source = capture_source();
+  e->kind = from_pool ? PROF_MEM_ALLOC_HIT : PROF_MEM_ALLOC_MISS;
+}
+
+void gpu_profile_core_free(uint64_t allocated, int to_pool,
+                           uint64_t live_bytes, uint64_t pool_bytes) {
+  if (!ROOM(P.m, P.nm, P.cm)) {
+    P.lost++;
+    return;
+  }
+  ProfMemEvent *e = &P.m[P.nm++];
+  e->time_ns = gpu_profile_now();
+  e->size = allocated;
+  e->allocated = allocated;
+  e->live_bytes = live_bytes;
+  e->pool_bytes = pool_bytes;
+  e->source = NOT_RUN;
+  e->kind = to_pool ? PROF_MEM_FREE_POOL : PROF_MEM_FREE_DEV;
+}
+
+void gpu_profile_core_gc(int retry, uint64_t start_ns, uint64_t end_ns,
+                         uint64_t bytes_before, uint64_t bytes_after,
+                         uint64_t graveyard_bytes,
+                         uint32_t buffers_before, uint32_t buffers_after) {
+  if (!ROOM(P.g, P.ng, P.cg)) {
+    P.lost++;
+    return;
+  }
+  ProfGcEvent *g = &P.g[P.ng++];
+  g->start = start_ns;
+  g->end = end_ns > start_ns ? end_ns : start_ns;
+  g->bytes_before = bytes_before;
+  g->bytes_after = bytes_after;
+  g->graveyard_bytes = graveyard_bytes;
+  g->buffers_before = buffers_before;
+  g->buffers_after = buffers_after;
+  g->retry = retry ? 1 : 0;
+}
+
+/* ---- Dispatch / batch / transfer hooks ---- */
 
 static void prof_hook_batch_begin(VkCommandBuffer cmd) {
   P.batch_first = P.nd;
@@ -854,6 +830,90 @@ const gpu_core_profiler gpu_profile_core_hooks = {
   prof_hook_shutdown,
 };
 
+/* ---- Shared formatting & classification helpers ---- */
+
+static const char *const reason_names[GPU_FLUSH_REASON_COUNT] = {
+  "sync", "buffer", "descriptor_sets", "push_constants", "eager", "sync_mode", "profile",
+  "timestamp_queries", "memory"
+};
+
+const char *gpu_prof_reason_name(GpuFlushReason r) {
+  return (unsigned)r < GPU_FLUSH_REASON_COUNT ? reason_names[r] : "unknown";
+}
+
+const char *gpu_prof_bottleneck_name(uint8_t b) {
+  switch (b) {
+    case PROF_BOTTLENECK_MEMORY_BOUND:  return "memory_bound";
+    case PROF_BOTTLENECK_LAUNCH_BOUND:  return "launch_bound";
+    case PROF_BOTTLENECK_COMPUTE_BOUND: return "compute_bound";
+    default:                            return NULL;
+  }
+}
+
+const char *gpu_prof_mem_kind_name(uint8_t k) {
+  switch (k) {
+    case PROF_MEM_ALLOC_MISS: return "alloc_miss";
+    case PROF_MEM_ALLOC_HIT:  return "alloc_hit";
+    case PROF_MEM_FREE_POOL:  return "free_pool";
+    case PROF_MEM_FREE_DEV:   return "free_device";
+    default:                  return "unknown";
+  }
+}
+
+const char *gpu_prof_label_of(const gpu_core_profile *r, const ProfDispatch *d) {
+  return d->label < r->nl ? r->l[d->label] : "unnamed";
+}
+
+const char *gpu_prof_source_of(const gpu_core_profile *r, const ProfDispatch *d) {
+  return d->source < r->nsrc ? r->src[d->source] : NULL;
+}
+
+uint64_t gpu_prof_since(const gpu_core_profile *r, uint64_t t) {
+  return t > r->start ? t - r->start : 0;
+}
+
+uint32_t gpu_prof_fusion_group_of(const gpu_core_profile *r, uint32_t idx) {
+  for (uint32_t i = 0; i < r->nf; i++) {
+    if (idx >= r->f[i].start && idx < r->f[i].start + r->f[i].count) return i;
+  }
+  return NOT_RUN;
+}
+
+double gpu_prof_dispatch_bw(const ProfDispatch *d, int *ok_out) {
+  const uint64_t ns = d->end > d->start ? d->end - d->start : 0;
+  if (d->batch == NOT_RUN || d->bytes == 0 || ns == 0) {
+    *ok_out = 0;
+    return 0.0;
+  }
+  double v = (double)d->bytes / (double)ns;
+  *ok_out = gpu_prof_isfinite(v) && v >= 0.0;
+  return *ok_out ? v : 0.0;
+}
+
+double gpu_prof_ratio_to_peak(double bw_gb_s, int bw_ok, const gpu_core_profile *r, int *ok_out) {
+  if (!bw_ok || !r->bw_valid || !(r->bw_gb_s > 0.0)) {
+    *ok_out = 0;
+    return 0.0;
+  }
+  double ratio = bw_gb_s / r->bw_gb_s;
+  *ok_out = gpu_prof_isfinite(ratio) && ratio >= 0.0;
+  return *ok_out ? ratio : 0.0;
+}
+
+const char *gpu_prof_us_fmt(char *out, size_t size, uint64_t ns) {
+  snprintf(out, size, "%llu.%03llu", (unsigned long long)(ns / 1000),
+           (unsigned long long)(ns % 1000));
+  return out;
+}
+
+const char *gpu_prof_clock_words(const gpu_core_profile *r) {
+  if (r->timestamps) return "GPU time from timestamp queries";
+  return r->asked ? "CPU-side time: each batch's wait, shared equally by its dispatches "
+                    "(this device has no timestamp queries)"
+                  : "CPU-side time: each batch's wait, shared equally by its dispatches "
+                    "(timestamps: false)";
+}
+
 /* ---- Fusion suggestions ---- */
 
 static int share_storage_buf(const ProfDispatch *a, const ProfDispatch *b) {
@@ -911,10 +971,274 @@ static int build_fusion_runs(gpu_core_profile *r) {
   return 1;
 }
 
+/* ---- Roofline classification ---- */
+
+static uint8_t classify_bottleneck(uint64_t bytes, uint64_t ns, double ratio, int ratio_ok,
+                                   int in_fusion, char **hint_out) {
+  *hint_out = NULL;
+  if (!ratio_ok || bytes == 0 || ns == 0) return PROF_BOTTLENECK_NONE;
+
+  const double time_us = (double)ns / 1000.0;
+  const double pct = ratio * 100.0;
+  char buf[256];
+
+  if (ratio >= 0.50) {
+    if (in_fusion) {
+      snprintf(buf, sizeof(buf),
+        "Memory-bandwidth bound (%.1f%% of measured copy BW); fuse adjacent passes with GPU.fuse to cut round-trips",
+        pct);
+    } else {
+      snprintf(buf, sizeof(buf),
+        "Memory-bandwidth bound (%.1f%% of measured copy BW); reduce buffer traffic via GPU.fuse or narrower dtypes",
+        pct);
+    }
+    *hint_out = dup_cstr(buf);
+    return PROF_BOTTLENECK_MEMORY_BOUND;
+  }
+
+  if ((bytes <= 65536 || time_us <= 20.0) && ratio < 0.25) {
+    if (in_fusion) {
+      snprintf(buf, sizeof(buf),
+        "Launch/overhead bound (%.1f%% BW, %llu bytes, %.1f us); fuse with GPU.fuse or keep batched",
+        pct, (unsigned long long)bytes, time_us);
+    } else {
+      snprintf(buf, sizeof(buf),
+        "Launch/overhead bound (%.1f%% BW, %llu bytes, %.1f us); batch more work or increase array size",
+        pct, (unsigned long long)bytes, time_us);
+    }
+    *hint_out = dup_cstr(buf);
+    return PROF_BOTTLENECK_LAUNCH_BOUND;
+  }
+
+  snprintf(buf, sizeof(buf),
+    "Compute or latency bound (%.1f%% of measured copy BW); inspect shader math, branching, or workgroup size",
+    pct);
+  *hint_out = dup_cstr(buf);
+  return PROF_BOTTLENECK_COMPUTE_BOUND;
+}
+
+static int build_roofline(gpu_core_profile *r) {
+  memset(r->roof_counts, 0, sizeof(r->roof_counts));
+
+  for (uint32_t i = 0; i < r->nd; i++) {
+    ProfDispatch *d = &r->d[i];
+    int bw_ok = 0, ratio_ok = 0;
+    double bw = gpu_prof_dispatch_bw(d, &bw_ok);
+    double ratio = gpu_prof_ratio_to_peak(bw, bw_ok, r, &ratio_ok);
+    uint64_t ns = (d->batch != NOT_RUN && d->end > d->start) ? (d->end - d->start) : 0;
+    int in_fusion = gpu_prof_fusion_group_of(r, i) != NOT_RUN;
+    d->bottleneck = classify_bottleneck(d->bytes, ns, ratio, ratio_ok, in_fusion, &d->hint);
+    if (d->bottleneck != PROF_BOTTLENECK_NONE && !d->hint) return 0;
+    if (d->bottleneck < 4) r->roof_counts[d->bottleneck]++;
+  }
+
+  if (r->nl == 0 || r->nd == 0) return 1;
+
+  uint32_t *idx_map = malloc(r->nl * sizeof(uint32_t));
+  int *in_fuse = calloc(r->nl, sizeof(int));
+  if (!idx_map || !in_fuse) {
+    free(idx_map);
+    free(in_fuse);
+    return 0;
+  }
+  for (uint32_t i = 0; i < r->nl; i++) idx_map[i] = NOT_RUN;
+
+  uint32_t cap = 0;
+  for (uint32_t i = 0; i < r->nd; i++) {
+    const ProfDispatch *d = &r->d[i];
+    uint32_t l = d->label < r->nl ? d->label : 0;
+    if (idx_map[l] == NOT_RUN) {
+      if (!ROOM(r->rops, r->nrops, cap)) {
+        free(idx_map);
+        free(in_fuse);
+        return 0;
+      }
+      idx_map[l] = r->nrops;
+      ProfRooflineOp *op = &r->rops[r->nrops++];
+      memset(op, 0, sizeof(*op));
+      op->label = l;
+    }
+    ProfRooflineOp *op = &r->rops[idx_map[l]];
+    op->count++;
+    op->bytes = add_sat_u64(op->bytes, d->bytes);
+    if (d->batch != NOT_RUN && d->end > d->start) {
+      op->time_ns = add_sat_u64(op->time_ns, d->end - d->start);
+    }
+    if (gpu_prof_fusion_group_of(r, i) != NOT_RUN) in_fuse[l] = 1;
+  }
+
+  for (uint32_t k = 0; k < r->nrops; k++) {
+    ProfRooflineOp *op = &r->rops[k];
+    if (op->bytes > 0 && op->time_ns > 0) {
+      double bw = (double)op->bytes / (double)op->time_ns;
+      if (gpu_prof_isfinite(bw) && bw >= 0.0) {
+        op->bw_gb_s = bw;
+        op->bw_ok = 1;
+        op->ratio = gpu_prof_ratio_to_peak(bw, 1, r, &op->ratio_ok);
+      }
+    }
+    uint64_t avg_bytes = op->count ? op->bytes / op->count : op->bytes;
+    uint64_t avg_ns = op->count ? op->time_ns / op->count : op->time_ns;
+    op->bottleneck = classify_bottleneck(avg_bytes, avg_ns, op->ratio, op->ratio_ok,
+                                         in_fuse[op->label], &op->hint);
+    if (op->bottleneck != PROF_BOTTLENECK_NONE && !op->hint) {
+      free(idx_map);
+      free(in_fuse);
+      return 0;
+    }
+  }
+
+  free(idx_map);
+  free(in_fuse);
+  return 1;
+}
+
+/* ---- Memory & GC diagnostics aggregation ---- */
+
+static int cmp_alloc_site_desc(const void *a, const void *b) {
+  const ProfAllocSite *x = (const ProfAllocSite *)a;
+  const ProfAllocSite *y = (const ProfAllocSite *)b;
+  if (x->total_bytes != y->total_bytes) return (x->total_bytes < y->total_bytes) ? 1 : -1;
+  if (x->count != y->count) return (x->count < y->count) ? 1 : -1;
+  return (x->source > y->source) - (x->source < y->source);
+}
+
+static int add_warning(gpu_core_profile *r, uint32_t *cap, const char *fmt, ...) GPU_CORE_PRINTF(3, 4);
+static int add_warning(gpu_core_profile *r, uint32_t *cap, const char *fmt, ...) {
+  if (!ROOM(r->warnings, r->nwarnings, *cap)) return 0;
+  va_list ap, ap2;
+  va_start(ap, fmt);
+  va_copy(ap2, ap);
+  int n = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    va_end(ap2);
+    return 0;
+  }
+  char *msg = malloc((size_t)n + 1);
+  if (!msg) {
+    va_end(ap2);
+    return 0;
+  }
+  vsnprintf(msg, (size_t)n + 1, fmt, ap2);
+  va_end(ap2);
+  r->warnings[r->nwarnings++] = msg;
+  return 1;
+}
+
+static int build_memory_diagnostics(gpu_core_profile *r) {
+  uint64_t peak_live = r->mem_start_live;
+  uint64_t peak_total = add_sat_u64(r->mem_start_live, r->mem_start_pool);
+  if (r->mem_end_live > peak_live) peak_live = r->mem_end_live;
+  uint64_t end_total = add_sat_u64(r->mem_end_live, r->mem_end_pool);
+  if (end_total > peak_total) peak_total = end_total;
+
+  uint32_t sites_cap = 0;
+  for (uint32_t i = 0; i < r->nm; i++) {
+    const ProfMemEvent *e = &r->m[i];
+    if (e->live_bytes > peak_live) peak_live = e->live_bytes;
+    uint64_t tot = add_sat_u64(e->live_bytes, e->pool_bytes);
+    if (tot > peak_total) peak_total = tot;
+
+    if (e->kind == PROF_MEM_ALLOC_HIT || e->kind == PROF_MEM_ALLOC_MISS) {
+      r->mem_allocs++;
+      r->mem_alloc_bytes = add_sat_u64(r->mem_alloc_bytes, e->allocated);
+      if (e->kind == PROF_MEM_ALLOC_HIT) r->mem_pool_hits++;
+      else r->mem_pool_misses++;
+
+      ProfAllocSite *found = NULL;
+      for (uint32_t s = 0; s < r->nsites; s++) {
+        if (r->sites[s].source == e->source) { found = &r->sites[s]; break; }
+      }
+      if (!found) {
+        if (!ROOM(r->sites, r->nsites, sites_cap)) return 0;
+        found = &r->sites[r->nsites++];
+        memset(found, 0, sizeof(*found));
+        found->source = e->source;
+      }
+      found->count++;
+      if (e->kind == PROF_MEM_ALLOC_HIT) found->pool_hits++;
+      else found->pool_misses++;
+      found->total_bytes = add_sat_u64(found->total_bytes, e->allocated);
+      if (e->allocated > found->max_bytes) found->max_bytes = e->allocated;
+    } else {
+      r->mem_frees++;
+    }
+  }
+  r->mem_peak_live = peak_live;
+  r->mem_peak_total = peak_total;
+
+  if (r->nsites > 1) {
+    qsort(r->sites, r->nsites, sizeof(ProfAllocSite), cmp_alloc_site_desc);
+  }
+
+  uint32_t oom_retries = 0;
+  for (uint32_t i = 0; i < r->ng; i++) {
+    uint64_t dur = r->g[i].end > r->g[i].start ? r->g[i].end - r->g[i].start : 0;
+    r->gc_total_ns = add_sat_u64(r->gc_total_ns, dur);
+    if (dur > r->gc_max_ns) r->gc_max_ns = dur;
+    if (r->g[i].retry) oom_retries++;
+  }
+
+  uint32_t wcap = 0;
+  const uint64_t block_ns = r->end > r->start ? r->end - r->start : 0;
+
+  if (r->ng > 0 &&
+      (r->gc_max_ns >= 1000000ULL || oom_retries > 0 ||
+       (block_ns > 0 && r->gc_total_ns * 10 >= block_ns))) {
+    double pct = block_ns > 0 ? (100.0 * (double)r->gc_total_ns / (double)block_ns) : 0.0;
+    if (!add_warning(r, &wcap,
+          "GC pause spike: %u runtime GC(s) (%u OOM retry) took %.3f us total (max %.3f us, %.1f%% of block); consider raising GPU.gc_threshold or reusing buffers",
+          (unsigned)r->ng, (unsigned)oom_retries,
+          (double)r->gc_total_ns / 1000.0, (double)r->gc_max_ns / 1000.0, pct)) {
+      return 0;
+    }
+  }
+
+  uint32_t pool_ops = r->mem_pool_hits + r->mem_pool_misses;
+  if (pool_ops >= 4 && (double)r->mem_pool_hits / (double)pool_ops < 0.50) {
+    double rate = 100.0 * (double)r->mem_pool_hits / (double)pool_ops;
+    if (!add_warning(r, &wcap,
+          "Low buffer pool hit rate: %.1f%% (%u hits / %u misses); check GPU.pool_limit or varying buffer sizes",
+          rate, (unsigned)r->mem_pool_hits, (unsigned)r->mem_pool_misses)) {
+      return 0;
+    }
+  }
+
+  uint32_t mem_waits = 0;
+  for (uint32_t i = 0; i < r->nb; i++) {
+    if (r->b[i].reason == GPU_FLUSH_MEMORY) mem_waits++;
+  }
+  if (mem_waits > 0) {
+    if (!add_warning(r, &wcap,
+          "Memory pressure forced %u early batch wait(s) (:memory); pending dispatches referenced freed temporaries",
+          (unsigned)mem_waits)) {
+      return 0;
+    }
+  }
+
+  if (r->mem_end_live > r->mem_start_live &&
+      (r->mem_end_live - r->mem_start_live) >= ((uint64_t)16 << 20)) {
+    double mib = (double)(r->mem_end_live - r->mem_start_live) / (1024.0 * 1024.0);
+    const char *top = (r->nsites > 0 && r->sites[0].source < r->nsrc)
+                        ? r->src[r->sites[0].source] : "unknown site";
+    if (!add_warning(r, &wcap,
+          "Live GPU memory grew by %.2f MiB during the block; top allocation site: %s",
+          mib, top)) {
+      return 0;
+    }
+  }
+
+  return 1;
+}
+
 /* ---- Profile creation and lifetime ---- */
 
 void gpu_core_profile_release(gpu_core_profile *r) {
   if (!r) return;
+  for (uint32_t i = 0; i < r->nd; i++) free(r->d[i].hint);
+  for (uint32_t i = 0; i < r->nrops; i++) free(r->rops[i].hint);
+  for (uint32_t i = 0; i < r->nwarnings; i++) free(r->warnings[i]);
   for (uint32_t i = 0; i < r->nl; i++) free(r->l[i]);
   for (uint32_t i = 0; i < r->nsrc; i++) free(r->src[i]);
   free(r->l);
@@ -922,11 +1246,17 @@ void gpu_core_profile_release(gpu_core_profile *r) {
   free(r->d);
   free(r->b);
   free(r->t);
+  free(r->m);
+  free(r->g);
+  free(r->sites);
+  free(r->rops);
+  free(r->warnings);
   free(r->f);
   free(r->counters_reason);
   counters_free_list(r->counters, r->ncounters);
   free(r->table_cache);
   free(r->trace_cache);
+  free(r->html_cache);
   free(r->inspect_cache);
   free(r);
 }
@@ -944,15 +1274,20 @@ static gpu_core_profile *profile_extract(const ProfMark *m, uint64_t end) {
   r->nd = P.nd - m->d0;
   r->nb = P.nb - m->b0;
   r->nt = P.nt - m->t0;
+  r->nm = P.nm - m->m0;
+  r->ng = P.ng - m->g0;
   r->d = copy_of(P.d + m->d0, r->nd, sizeof(ProfDispatch));
   r->b = copy_of(P.b + m->b0, r->nb, sizeof(ProfBatch));
   r->t = copy_of(P.t + m->t0, r->nt, sizeof(ProfTransfer));
+  r->m = copy_of(P.m + m->m0, r->nm, sizeof(ProfMemEvent));
+  r->g = copy_of(P.g + m->g0, r->ng, sizeof(ProfGcEvent));
   r->l = calloc(P.nl ? P.nl : 1, sizeof(char *));
   r->src = calloc(P.nsrc ? P.nsrc : 1, sizeof(char *));
-  if (!r->d || !r->b || !r->t || !r->l || !r->src) {
+  if (!r->d || !r->b || !r->t || !r->m || !r->g || !r->l || !r->src) {
     gpu_core_profile_release(r);
     return NULL;
   }
+  for (uint32_t i = 0; i < r->nd; i++) r->d[i].hint = NULL;
   for (uint32_t i = 0; i < P.nl; i++) {
     r->l[i] = dup_cstr(P.l[i]);
     if (!r->l[i]) {
@@ -976,6 +1311,10 @@ static gpu_core_profile *profile_extract(const ProfMark *m, uint64_t end) {
   }
   r->start = m->start;
   r->end = end > m->start ? end : m->start;
+  r->mem_start_live = m->start_live;
+  r->mem_start_pool = m->start_pool;
+  r->mem_end_live = (uint64_t)g_ctx.mem_bytes;
+  r->mem_end_pool = (uint64_t)g_ctx.pool.bytes;
   r->timestamps = P.timestamps;
   r->asked = P.asked;
   r->period = g_ctx.timestamp_period;
@@ -999,7 +1338,7 @@ static gpu_core_profile *profile_extract(const ProfMark *m, uint64_t end) {
     r->ncounters = P.ncounters;
   }
   snprintf(r->device, sizeof(r->device), "%s", gpu_core_device_name());
-  if (!build_fusion_runs(r)) {
+  if (!build_fusion_runs(r) || !build_roofline(r) || !build_memory_diagnostics(r)) {
     gpu_core_profile_release(r);
     return NULL;
   }
@@ -1057,7 +1396,11 @@ long gpu_core_profile_open(long timestamps_given, long timestamps_want) {
   m->d0 = P.nd;
   m->b0 = P.nb;
   m->t0 = P.nt;
+  m->m0 = P.nm;
+  m->g0 = P.ng;
   m->start = gpu_profile_now();
+  m->start_live = (uint64_t)g_ctx.mem_bytes;
+  m->start_pool = (uint64_t)g_ctx.pool.bytes;
   return 0;
 }
 
@@ -1082,28 +1425,7 @@ gpu_core_profile *gpu_core_profile_close(long keep) {
   return r;
 }
 
-/* ---- Bandwidth math & probe ---- */
-
-static double dispatch_bw_gb_s(const ProfDispatch *d, int *ok_out) {
-  const uint64_t ns = d->end > d->start ? d->end - d->start : 0;
-  if (d->batch == NOT_RUN || d->bytes == 0 || ns == 0) {
-    *ok_out = 0;
-    return 0.0;
-  }
-  double v = (double)d->bytes / (double)ns;
-  *ok_out = prof_isfinite(v) && v >= 0.0;
-  return *ok_out ? v : 0.0;
-}
-
-static double ratio_to_peak(double bw_gb_s, int bw_ok, const gpu_core_profile *r, int *ok_out) {
-  if (!bw_ok || !r->bw_valid || !(r->bw_gb_s > 0.0)) {
-    *ok_out = 0;
-    return 0.0;
-  }
-  double ratio = bw_gb_s / r->bw_gb_s;
-  *ok_out = prof_isfinite(ratio) && ratio >= 0.0;
-  return *ok_out ? ratio : 0.0;
-}
+/* ---- Bandwidth probe ---- */
 
 static int cmp_u64(const void *a, const void *b) {
   uint64_t x = *(const uint64_t *)a;
@@ -1315,7 +1637,7 @@ long gpu_core_measure_bandwidth(int64_t bytes_arg, long iterations_arg, long wan
                     : median_u64(cpu_samples, iterations);
   if (res.median_ns > 0.0) {
     double bw = (double)res.transferred / res.median_ns;
-    if (prof_isfinite(bw) && bw > 0.0) {
+    if (gpu_prof_isfinite(bw) && bw > 0.0) {
       res.bw_gb_s = bw;
       res.bw_ok = 1;
       P.bw_valid = 1;
@@ -1612,27 +1934,6 @@ const char *gpu_core_bench_to_s(gpu_core_bench *b) {
 
 /* ---- Reading a GPU::Profile ---- */
 
-static const char *const reason_names[GPU_FLUSH_REASON_COUNT] = {
-  "sync", "buffer", "descriptor_sets", "push_constants", "eager", "sync_mode", "profile",
-  "timestamp_queries", "memory"
-};
-
-static const char *reason_name(GpuFlushReason r) {
-  return (unsigned)r < GPU_FLUSH_REASON_COUNT ? reason_names[r] : "unknown";
-}
-
-static const char *label_of(const gpu_core_profile *r, const ProfDispatch *d) {
-  return d->label < r->nl ? r->l[d->label] : "unnamed";
-}
-
-static const char *source_of(const gpu_core_profile *r, const ProfDispatch *d) {
-  return d->source < r->nsrc ? r->src[d->source] : NULL;
-}
-
-static uint64_t since(const gpu_core_profile *r, uint64_t t) {
-  return t > r->start ? t - r->start : 0;
-}
-
 const char *gpu_core_profile_device(const gpu_core_profile *p) { return p ? p->device : ""; }
 long        gpu_core_profile_clock_gpu(const gpu_core_profile *p) { return (p && p->timestamps) ? 1 : 0; }
 double      gpu_core_profile_time_us(const gpu_core_profile *p) {
@@ -1650,11 +1951,11 @@ static const ProfDispatch *disp_at(const gpu_core_profile *p, long i) {
 }
 const char *gpu_core_profile_dispatch_label(const gpu_core_profile *p, long i) {
   const ProfDispatch *d = disp_at(p, i);
-  return d ? label_of(p, d) : "unnamed";
+  return d ? gpu_prof_label_of(p, d) : "unnamed";
 }
 const char *gpu_core_profile_dispatch_source(const gpu_core_profile *p, long i) {
   const ProfDispatch *d = disp_at(p, i);
-  return d ? source_of(p, d) : NULL;
+  return d ? gpu_prof_source_of(p, d) : NULL;
 }
 long gpu_core_profile_dispatch_batch(const gpu_core_profile *p, long i) {
   const ProfDispatch *d = disp_at(p, i);
@@ -1682,20 +1983,20 @@ int64_t gpu_core_profile_dispatch_bytes(const gpu_core_profile *p, long i) {
 long gpu_core_profile_dispatch_has_bandwidth(const gpu_core_profile *p, long i) {
   const ProfDispatch *d = disp_at(p, i);
   int ok = 0;
-  if (d) dispatch_bw_gb_s(d, &ok);
+  if (d) gpu_prof_dispatch_bw(d, &ok);
   return ok ? 1 : 0;
 }
 double gpu_core_profile_dispatch_bandwidth_gb_s(const gpu_core_profile *p, long i) {
   const ProfDispatch *d = disp_at(p, i);
   int ok = 0;
-  return d ? dispatch_bw_gb_s(d, &ok) : 0.0;
+  return d ? gpu_prof_dispatch_bw(d, &ok) : 0.0;
 }
 long gpu_core_profile_dispatch_has_bandwidth_ratio(const gpu_core_profile *p, long i) {
   const ProfDispatch *d = disp_at(p, i);
   int bw_ok = 0, ratio_ok = 0;
   if (d) {
-    double bw = dispatch_bw_gb_s(d, &bw_ok);
-    ratio_to_peak(bw, bw_ok, p, &ratio_ok);
+    double bw = gpu_prof_dispatch_bw(d, &bw_ok);
+    gpu_prof_ratio_to_peak(bw, bw_ok, p, &ratio_ok);
   }
   return ratio_ok ? 1 : 0;
 }
@@ -1703,8 +2004,225 @@ double gpu_core_profile_dispatch_bandwidth_ratio(const gpu_core_profile *p, long
   const ProfDispatch *d = disp_at(p, i);
   int bw_ok = 0, ratio_ok = 0;
   if (!d) return 0.0;
-  double bw = dispatch_bw_gb_s(d, &bw_ok);
-  return ratio_to_peak(bw, bw_ok, p, &ratio_ok);
+  double bw = gpu_prof_dispatch_bw(d, &bw_ok);
+  return gpu_prof_ratio_to_peak(bw, bw_ok, p, &ratio_ok);
+}
+const char *gpu_core_profile_dispatch_bottleneck(const gpu_core_profile *p, long i) {
+  const ProfDispatch *d = disp_at(p, i);
+  return d ? gpu_prof_bottleneck_name(d->bottleneck) : NULL;
+}
+const char *gpu_core_profile_dispatch_hint(const gpu_core_profile *p, long i) {
+  const ProfDispatch *d = disp_at(p, i);
+  return d ? d->hint : NULL;
+}
+
+/* Roofline getters */
+long gpu_core_profile_roofline_available(const gpu_core_profile *p) {
+  return (p && p->bw_valid && p->bw_gb_s > 0.0) ? 1 : 0;
+}
+long gpu_core_profile_roofline_bw_clock_gpu(const gpu_core_profile *p) {
+  return (p && p->bw_gpu) ? 1 : 0;
+}
+long gpu_core_profile_roofline_count(const gpu_core_profile *p, long kind) {
+  if (!p || kind < 0 || kind >= 4) return 0;
+  return (long)p->roof_counts[kind];
+}
+long gpu_core_profile_roofline_op_count(const gpu_core_profile *p) {
+  return p ? (long)p->nrops : 0;
+}
+static const ProfRooflineOp *rop_at(const gpu_core_profile *p, long i) {
+  if (!p || i < 0 || (uint64_t)i >= p->nrops) return NULL;
+  return &p->rops[i];
+}
+const char *gpu_core_profile_roofline_op_label(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return (op && op->label < p->nl) ? p->l[op->label] : "unnamed";
+}
+long gpu_core_profile_roofline_op_calls(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return op ? (long)op->count : 0;
+}
+double gpu_core_profile_roofline_op_time_us(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return op ? (double)op->time_ns / 1000.0 : 0.0;
+}
+int64_t gpu_core_profile_roofline_op_bytes(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return op ? clamp_i64(op->bytes) : 0;
+}
+long gpu_core_profile_roofline_op_has_bw(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return (op && op->bw_ok) ? 1 : 0;
+}
+double gpu_core_profile_roofline_op_bw_gb_s(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return (op && op->bw_ok) ? op->bw_gb_s : 0.0;
+}
+long gpu_core_profile_roofline_op_has_ratio(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return (op && op->ratio_ok) ? 1 : 0;
+}
+double gpu_core_profile_roofline_op_ratio(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return (op && op->ratio_ok) ? op->ratio : 0.0;
+}
+const char *gpu_core_profile_roofline_op_bottleneck(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return op ? gpu_prof_bottleneck_name(op->bottleneck) : NULL;
+}
+const char *gpu_core_profile_roofline_op_hint(const gpu_core_profile *p, long i) {
+  const ProfRooflineOp *op = rop_at(p, i);
+  return op ? op->hint : NULL;
+}
+
+/* Memory & GC getters */
+int64_t gpu_core_profile_mem_start_bytes(const gpu_core_profile *p) {
+  return p ? clamp_i64(add_sat_u64(p->mem_start_live, p->mem_start_pool)) : 0;
+}
+int64_t gpu_core_profile_mem_end_bytes(const gpu_core_profile *p) {
+  return p ? clamp_i64(add_sat_u64(p->mem_end_live, p->mem_end_pool)) : 0;
+}
+int64_t gpu_core_profile_mem_start_live_bytes(const gpu_core_profile *p) {
+  return p ? clamp_i64(p->mem_start_live) : 0;
+}
+int64_t gpu_core_profile_mem_end_live_bytes(const gpu_core_profile *p) {
+  return p ? clamp_i64(p->mem_end_live) : 0;
+}
+int64_t gpu_core_profile_mem_peak_bytes(const gpu_core_profile *p) {
+  return p ? clamp_i64(p->mem_peak_total) : 0;
+}
+int64_t gpu_core_profile_mem_peak_live_bytes(const gpu_core_profile *p) {
+  return p ? clamp_i64(p->mem_peak_live) : 0;
+}
+long    gpu_core_profile_mem_allocs(const gpu_core_profile *p) { return p ? (long)p->mem_allocs : 0; }
+long    gpu_core_profile_mem_frees(const gpu_core_profile *p)  { return p ? (long)p->mem_frees : 0; }
+int64_t gpu_core_profile_mem_alloc_bytes(const gpu_core_profile *p) {
+  return p ? clamp_i64(p->mem_alloc_bytes) : 0;
+}
+long gpu_core_profile_mem_pool_hits(const gpu_core_profile *p)   { return p ? (long)p->mem_pool_hits : 0; }
+long gpu_core_profile_mem_pool_misses(const gpu_core_profile *p) { return p ? (long)p->mem_pool_misses : 0; }
+long gpu_core_profile_mem_has_pool_hit_rate(const gpu_core_profile *p) {
+  return (p && (p->mem_pool_hits + p->mem_pool_misses) > 0) ? 1 : 0;
+}
+double gpu_core_profile_mem_pool_hit_rate(const gpu_core_profile *p) {
+  if (!p) return 0.0;
+  uint32_t tot = p->mem_pool_hits + p->mem_pool_misses;
+  return tot > 0 ? (double)p->mem_pool_hits / (double)tot : 0.0;
+}
+
+long   gpu_core_profile_gc_count(const gpu_core_profile *p)    { return p ? (long)p->ng : 0; }
+double gpu_core_profile_gc_total_us(const gpu_core_profile *p) { return p ? (double)p->gc_total_ns / 1000.0 : 0.0; }
+double gpu_core_profile_gc_max_us(const gpu_core_profile *p)   { return p ? (double)p->gc_max_ns / 1000.0 : 0.0; }
+
+static const ProfGcEvent *gc_at(const gpu_core_profile *p, long i) {
+  if (!p || i < 0 || (uint64_t)i >= p->ng) return NULL;
+  return &p->g[i];
+}
+const char *gpu_core_profile_gc_reason(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  return g ? (g->retry ? "oom_retry" : "threshold") : "threshold";
+}
+double gpu_core_profile_gc_start_us(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  return g ? (double)gpu_prof_since(p, g->start) / 1000.0 : 0.0;
+}
+double gpu_core_profile_gc_time_us(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  return g ? (double)(g->end - g->start) / 1000.0 : 0.0;
+}
+int64_t gpu_core_profile_gc_bytes_before(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  return g ? clamp_i64(g->bytes_before) : 0;
+}
+int64_t gpu_core_profile_gc_bytes_after(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  return g ? clamp_i64(g->bytes_after) : 0;
+}
+int64_t gpu_core_profile_gc_bytes_freed(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  if (!g || g->bytes_before <= g->bytes_after) return 0;
+  return clamp_i64(g->bytes_before - g->bytes_after);
+}
+long gpu_core_profile_gc_buffers_freed(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  if (!g || g->buffers_before <= g->buffers_after) return 0;
+  return (long)(g->buffers_before - g->buffers_after);
+}
+int64_t gpu_core_profile_gc_graveyard_bytes(const gpu_core_profile *p, long i) {
+  const ProfGcEvent *g = gc_at(p, i);
+  return g ? clamp_i64(g->graveyard_bytes) : 0;
+}
+
+long gpu_core_profile_alloc_site_count(const gpu_core_profile *p) { return p ? (long)p->nsites : 0; }
+static const ProfAllocSite *site_at(const gpu_core_profile *p, long i) {
+  if (!p || i < 0 || (uint64_t)i >= p->nsites) return NULL;
+  return &p->sites[i];
+}
+const char *gpu_core_profile_alloc_site_source(const gpu_core_profile *p, long i) {
+  const ProfAllocSite *s = site_at(p, i);
+  if (!s || s->source >= p->nsrc) return NULL;
+  return p->src[s->source];
+}
+long gpu_core_profile_alloc_site_allocs(const gpu_core_profile *p, long i) {
+  const ProfAllocSite *s = site_at(p, i);
+  return s ? (long)s->count : 0;
+}
+int64_t gpu_core_profile_alloc_site_total_bytes(const gpu_core_profile *p, long i) {
+  const ProfAllocSite *s = site_at(p, i);
+  return s ? clamp_i64(s->total_bytes) : 0;
+}
+int64_t gpu_core_profile_alloc_site_max_bytes(const gpu_core_profile *p, long i) {
+  const ProfAllocSite *s = site_at(p, i);
+  return s ? clamp_i64(s->max_bytes) : 0;
+}
+long gpu_core_profile_alloc_site_pool_hits(const gpu_core_profile *p, long i) {
+  const ProfAllocSite *s = site_at(p, i);
+  return s ? (long)s->pool_hits : 0;
+}
+long gpu_core_profile_alloc_site_pool_misses(const gpu_core_profile *p, long i) {
+  const ProfAllocSite *s = site_at(p, i);
+  return s ? (long)s->pool_misses : 0;
+}
+
+long gpu_core_profile_mem_event_count(const gpu_core_profile *p) { return p ? (long)p->nm : 0; }
+static const ProfMemEvent *mev_at(const gpu_core_profile *p, long i) {
+  if (!p || i < 0 || (uint64_t)i >= p->nm) return NULL;
+  return &p->m[i];
+}
+double gpu_core_profile_mem_event_time_us(const gpu_core_profile *p, long i) {
+  const ProfMemEvent *e = mev_at(p, i);
+  return e ? (double)gpu_prof_since(p, e->time_ns) / 1000.0 : 0.0;
+}
+const char *gpu_core_profile_mem_event_kind(const gpu_core_profile *p, long i) {
+  const ProfMemEvent *e = mev_at(p, i);
+  return e ? gpu_prof_mem_kind_name(e->kind) : "unknown";
+}
+int64_t gpu_core_profile_mem_event_bytes(const gpu_core_profile *p, long i) {
+  const ProfMemEvent *e = mev_at(p, i);
+  return e ? clamp_i64(e->allocated) : 0;
+}
+int64_t gpu_core_profile_mem_event_live_bytes(const gpu_core_profile *p, long i) {
+  const ProfMemEvent *e = mev_at(p, i);
+  return e ? clamp_i64(e->live_bytes) : 0;
+}
+int64_t gpu_core_profile_mem_event_pool_bytes(const gpu_core_profile *p, long i) {
+  const ProfMemEvent *e = mev_at(p, i);
+  return e ? clamp_i64(e->pool_bytes) : 0;
+}
+int64_t gpu_core_profile_mem_event_total_bytes(const gpu_core_profile *p, long i) {
+  const ProfMemEvent *e = mev_at(p, i);
+  return e ? clamp_i64(add_sat_u64(e->live_bytes, e->pool_bytes)) : 0;
+}
+const char *gpu_core_profile_mem_event_source(const gpu_core_profile *p, long i) {
+  const ProfMemEvent *e = mev_at(p, i);
+  if (!e || e->source >= p->nsrc) return NULL;
+  return p->src[e->source];
+}
+
+long gpu_core_profile_mem_warning_count(const gpu_core_profile *p) { return p ? (long)p->nwarnings : 0; }
+const char *gpu_core_profile_mem_warning(const gpu_core_profile *p, long i) {
+  if (!p || i < 0 || (uint64_t)i >= p->nwarnings) return NULL;
+  return p->warnings[i];
 }
 
 /* Fusion suggestions */
@@ -1740,7 +2258,7 @@ double gpu_core_profile_fusion_time_us(const gpu_core_profile *p, long i) {
 const char *gpu_core_profile_fusion_source(const gpu_core_profile *p, long i) {
   const FusionRun *fr = fusion_at(p, i);
   if (!fr || fr->start >= p->nd) return NULL;
-  return source_of(p, &p->d[fr->start]);
+  return gpu_prof_source_of(p, &p->d[fr->start]);
 }
 
 /* Waits */
@@ -1751,7 +2269,7 @@ static const ProfBatch *wait_at(const gpu_core_profile *p, long i) {
 }
 const char *gpu_core_profile_wait_reason(const gpu_core_profile *p, long i) {
   const ProfBatch *b = wait_at(p, i);
-  return b ? reason_name(b->reason) : "unknown";
+  return b ? gpu_prof_reason_name(b->reason) : "unknown";
 }
 long gpu_core_profile_wait_dispatches(const gpu_core_profile *p, long i) {
   const ProfBatch *b = wait_at(p, i);
@@ -1816,20 +2334,6 @@ const char *gpu_core_profile_counter_storage(const gpu_core_profile *p, long i) 
 
 /* ---- Text formatting ---- */
 
-static const char *us_fmt(char *out, size_t size, uint64_t ns) {
-  snprintf(out, size, "%llu.%03llu", (unsigned long long)(ns / 1000),
-           (unsigned long long)(ns % 1000));
-  return out;
-}
-
-static const char *clock_words(const gpu_core_profile *r) {
-  if (r->timestamps) return "GPU time from timestamp queries";
-  return r->asked ? "CPU-side time: each batch's wait, shared equally by its dispatches "
-                    "(this device has no timestamp queries)"
-                  : "CPU-side time: each batch's wait, shared equally by its dispatches "
-                    "(timestamps: false)";
-}
-
 static const char *format_source_short(char *out, size_t out_size, const char *src, uint32_t extra) {
   if (!src) return "-";
   char suffix[24];
@@ -1846,6 +2350,19 @@ static const char *format_source_short(char *out, size_t out_size, const char *s
   memcpy(out, "...", 3);
   memcpy(out + 3, src + slen - keep, keep);
   memcpy(out + 3 + keep, suffix, xlen + 1);
+  return out;
+}
+
+static const char *fmt_bytes_short(char *out, size_t size, uint64_t bytes) {
+  if (bytes >= ((uint64_t)1 << 30)) {
+    snprintf(out, size, "%.2f GiB", (double)bytes / (double)((uint64_t)1 << 30));
+  } else if (bytes >= ((uint64_t)1 << 20)) {
+    snprintf(out, size, "%.2f MiB", (double)bytes / (double)((uint64_t)1 << 20));
+  } else if (bytes >= 1024ULL) {
+    snprintf(out, size, "%.1f KiB", (double)bytes / 1024.0);
+  } else {
+    snprintf(out, size, "%llu B", (unsigned long long)bytes);
+  }
   return out;
 }
 
@@ -1870,8 +2387,8 @@ const char *gpu_core_profile_table(gpu_core_profile *r) {
   if (r->table_cache) return r->table_cache;
 
   ProfStrBuf sb;
-  sb_init(&sb, 1536);
-  char t1[32], t2[32], t3[32], bws[32], pks[32], srcbuf[48];
+  sb_init(&sb, 2048);
+  char t1[32], t2[32], t3[32], bws[32], pks[32], srcbuf[48], b1[32], b2[32];
 
   uint64_t bytes = 0, transfer_ns = 0;
   for (uint32_t i = 0; i < r->nt; i++) {
@@ -1879,10 +2396,10 @@ const char *gpu_core_profile_table(gpu_core_profile *r) {
     transfer_ns += r->t[i].end - r->t[i].start;
   }
   sb_catf(&sb, "GPU.profile on %s: %s us, %u dispatch%s, %u wait%s, %u transfer%s\n",
-          r->device, us_fmt(t1, sizeof(t1), r->end - r->start),
+          r->device, gpu_prof_us_fmt(t1, sizeof(t1), r->end - r->start),
           (unsigned)r->nd, r->nd == 1 ? "" : "es", (unsigned)r->nb, r->nb == 1 ? "" : "s",
           (unsigned)r->nt, r->nt == 1 ? "" : "s");
-  sb_catf(&sb, "dispatch time: %s\n", clock_words(r));
+  sb_catf(&sb, "dispatch time: %s\n", gpu_prof_clock_words(r));
   if (r->bw_valid && r->bw_gb_s > 0.0) {
     sb_catf(&sb, "device bandwidth: %.3f GB/s (measured copy, %s clock)\n",
             r->bw_gb_s, r->bw_gpu ? "gpu" : "cpu");
@@ -1957,7 +2474,8 @@ const char *gpu_core_profile_table(gpu_core_profile *r) {
     const char *src_str = first_src[l] < r->nsrc ? r->src[first_src[l]] : NULL;
     sb_catf(&sb, "%-*.*s %6u %14s %14s %5u.%u%% %12llu %10s %7s  %s\n",
             width, LABEL_MAX, r->l[l], (unsigned)count[l],
-            us_fmt(t1, sizeof(t1), ns[l]), us_fmt(t2, sizeof(t2), count[l] ? ns[l] / count[l] : 0),
+            gpu_prof_us_fmt(t1, sizeof(t1), ns[l]),
+            gpu_prof_us_fmt(t2, sizeof(t2), count[l] ? ns[l] / count[l] : 0),
             (unsigned)(per_mille / 10), (unsigned)(per_mille % 10),
             (unsigned long long)lbytes[l], bws, pks,
             format_source_short(srcbuf, sizeof(srcbuf), src_str, extra_src[l]));
@@ -1975,7 +2493,7 @@ const char *gpu_core_profile_table(gpu_core_profile *r) {
     snprintf(pks, sizeof(pks), "-");
   }
   sb_catf(&sb, "%-*s %6u %14s %14s %7s %12llu %10s %7s\n",
-          width, "total", (unsigned)r->nd, us_fmt(t1, sizeof(t1), total), "", "",
+          width, "total", (unsigned)r->nd, gpu_prof_us_fmt(t1, sizeof(t1), total), "", "",
           (unsigned long long)total_bytes, bws, pks);
   free(count); free(ns); free(lbytes); free(order); free(first_src); free(extra_src);
 
@@ -2006,17 +2524,62 @@ const char *gpu_core_profile_table(gpu_core_profile *r) {
           "GPU busy (us)", "dispatches");
   for (uint32_t k = 0; k < nreasons; k++) {
     GpuFlushReason w = worder[k];
-    sb_catf(&sb, "%-*s %6u %14s %14s %11u\n", wwidth, reason_name(w), (unsigned)wcount[w],
-            us_fmt(t1, sizeof(t1), wns[w]), wany_gpu[w] ? us_fmt(t2, sizeof(t2), wgpu[w]) : "-",
+    sb_catf(&sb, "%-*s %6u %14s %14s %11u\n", wwidth, gpu_prof_reason_name(w), (unsigned)wcount[w],
+            gpu_prof_us_fmt(t1, sizeof(t1), wns[w]),
+            wany_gpu[w] ? gpu_prof_us_fmt(t2, sizeof(t2), wgpu[w]) : "-",
             (unsigned)wdisp[w]);
   }
   sb_catf(&sb, "%-*s %6u %14s %14s %11u\n", wwidth, "total", (unsigned)r->nb,
-          us_fmt(t1, sizeof(t1), all_ns), any_gpu ? us_fmt(t2, sizeof(t2), all_gpu) : "-",
+          gpu_prof_us_fmt(t1, sizeof(t1), all_ns),
+          any_gpu ? gpu_prof_us_fmt(t2, sizeof(t2), all_gpu) : "-",
           (unsigned)all_disp);
 
   sb_catf(&sb, "\n%-*s %6s %14s %14s\n", wwidth, "transfers", "count", "bytes", "time (us)");
   sb_catf(&sb, "%-*s %6u %14llu %14s\n", wwidth, "mapped buffers", (unsigned)r->nt,
-          (unsigned long long)bytes, us_fmt(t3, sizeof(t3), transfer_ns));
+          (unsigned long long)bytes, gpu_prof_us_fmt(t3, sizeof(t3), transfer_ns));
+
+  /* Roofline summary when device bandwidth is measured and dispatches exist. */
+  if (r->bw_valid && r->bw_gb_s > 0.0 && r->nrops > 0) {
+    sb_catf(&sb, "\nroofline classification (memory_bound: %u, launch_bound: %u, compute_bound: %u, unclassified: %u):\n",
+            (unsigned)r->roof_counts[PROF_BOTTLENECK_MEMORY_BOUND],
+            (unsigned)r->roof_counts[PROF_BOTTLENECK_LAUNCH_BOUND],
+            (unsigned)r->roof_counts[PROF_BOTTLENECK_COMPUTE_BOUND],
+            (unsigned)r->roof_counts[PROF_BOTTLENECK_NONE]);
+    for (uint32_t k = 0; k < r->nrops; k++) {
+      const ProfRooflineOp *op = &r->rops[k];
+      const char *bn = gpu_prof_bottleneck_name(op->bottleneck);
+      sb_catf(&sb, "  %-*.*s  %-13s  %s\n",
+              width, LABEL_MAX, r->l[op->label],
+              bn ? bn : "unclassified",
+              op->hint ? op->hint : "-");
+    }
+  }
+
+  /* Memory & GC diagnostics summary. */
+  if (r->mem_allocs > 0 || r->mem_frees > 0 || r->ng > 0) {
+    uint32_t pool_ops = r->mem_pool_hits + r->mem_pool_misses;
+    sb_catf(&sb, "\nmemory & GC: peak %s (live %s), %u alloc%s (%s), %u free%s",
+            fmt_bytes_short(b1, sizeof(b1), r->mem_peak_total),
+            fmt_bytes_short(b2, sizeof(b2), r->mem_peak_live),
+            (unsigned)r->mem_allocs, r->mem_allocs == 1 ? "" : "s",
+            fmt_bytes_short(t1, sizeof(t1), r->mem_alloc_bytes),
+            (unsigned)r->mem_frees, r->mem_frees == 1 ? "" : "s");
+    if (pool_ops > 0) {
+      sb_catf(&sb, ", pool hit %.1f%% (%u/%u)",
+              100.0 * (double)r->mem_pool_hits / (double)pool_ops,
+              (unsigned)r->mem_pool_hits, (unsigned)pool_ops);
+    }
+    sb_catf(&sb, ", %u GC%s", (unsigned)r->ng, r->ng == 1 ? "" : "s");
+    if (r->ng > 0) {
+      sb_catf(&sb, " (%s us total, max %s us)",
+              gpu_prof_us_fmt(t2, sizeof(t2), r->gc_total_ns),
+              gpu_prof_us_fmt(t3, sizeof(t3), r->gc_max_ns));
+    }
+    sb_cat_cstr(&sb, "\n");
+    for (uint32_t i = 0; i < r->nwarnings; i++) {
+      sb_catf(&sb, "  warning: %s\n", r->warnings[i]);
+    }
+  }
 
   if (r->nf > 0) {
     sb_cat_cstr(&sb, "\nfusion suggestions (GPU.fuse):\n");
@@ -2025,11 +2588,11 @@ const char *gpu_core_profile_table(gpu_core_profile *r) {
       sb_catf(&sb, "  batch %u: %u dispatches (", (unsigned)fr->batch, (unsigned)fr->count);
       for (uint32_t k = 0; k < fr->count; k++) {
         if (k > 0) sb_cat_cstr(&sb, ", ");
-        sb_cat_cstr(&sb, label_of(r, &r->d[fr->start + k]));
+        sb_cat_cstr(&sb, gpu_prof_label_of(r, &r->d[fr->start + k]));
       }
       sb_catf(&sb, "), %llu elements, %s us",
-              (unsigned long long)fr->elements, us_fmt(t1, sizeof(t1), fr->time_ns));
-      const char *src = source_of(r, &r->d[fr->start]);
+              (unsigned long long)fr->elements, gpu_prof_us_fmt(t1, sizeof(t1), fr->time_ns));
+      const char *src = gpu_prof_source_of(r, &r->d[fr->start]);
       if (src) {
         sb_cat_cstr(&sb, " [");
         sb_cat_cstr(&sb, src);
@@ -2077,7 +2640,7 @@ const char *gpu_core_profile_table(gpu_core_profile *r) {
 
 enum { TID_HOST = 1, TID_WAIT = 2, TID_GPU = 3 };
 
-static void sb_json_str(ProfStrBuf *sb, const char *prefix, const char *str) {
+void gpu_prof_sb_json_str(ProfStrBuf *sb, const char *prefix, const char *str) {
   sb_cat_cstr(sb, "\"");
   if (prefix) sb_cat_cstr(sb, prefix);
   for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
@@ -2095,13 +2658,13 @@ static void sb_json_str(ProfStrBuf *sb, const char *prefix, const char *str) {
   sb_cat_cstr(sb, "\"");
 }
 
-static void sb_json_str_or_null(ProfStrBuf *sb, const char *str) {
-  if (str) sb_json_str(sb, NULL, str);
+void gpu_prof_sb_json_str_or_null(ProfStrBuf *sb, const char *str) {
+  if (str) gpu_prof_sb_json_str(sb, NULL, str);
   else sb_cat_cstr(sb, "null");
 }
 
-static void sb_json_float_or_null(ProfStrBuf *sb, double v, int ok) {
-  if (ok && prof_isfinite(v)) sb_catf(sb, "%.6f", v);
+void gpu_prof_sb_json_float_or_null(ProfStrBuf *sb, double v, int ok) {
+  if (ok && gpu_prof_isfinite(v)) sb_catf(sb, "%.6f", v);
   else sb_cat_cstr(sb, "null");
 }
 
@@ -2109,7 +2672,7 @@ static void trace_meta(ProfStrBuf *sb, int first, const char *what, int tid,
                        const char *key, const char *value, int number) {
   sb_catf(sb, "%s{\"name\":\"%s\",\"ph\":\"M\",\"pid\":1,\"tid\":%d,\"ts\":0,\"args\":{\"%s\":",
           first ? "" : ",\n", what, tid, key);
-  if (value) sb_json_str(sb, NULL, value);
+  if (value) gpu_prof_sb_json_str(sb, NULL, value);
   else sb_catf(sb, "%d", number);
   sb_cat_cstr(sb, "}}");
 }
@@ -2117,18 +2680,12 @@ static void trace_meta(ProfStrBuf *sb, int first, const char *what, int tid,
 static void trace_slice(ProfStrBuf *sb, const gpu_core_profile *r, const char *prefix,
                         const char *name, const char *cat, int tid, uint64_t start, uint64_t end) {
   char t1[32], t2[32];
-  uint64_t ts = since(r, start), te = since(r, end);
+  uint64_t ts = gpu_prof_since(r, start), te = gpu_prof_since(r, end);
   sb_cat_cstr(sb, ",\n{\"name\":");
-  sb_json_str(sb, prefix, name);
+  gpu_prof_sb_json_str(sb, prefix, name);
   sb_catf(sb, ",\"cat\":\"%s\",\"ph\":\"X\",\"pid\":1,\"tid\":%d,\"ts\":%s,\"dur\":%s,\"args\":",
-          cat, tid, us_fmt(t1, sizeof(t1), ts), us_fmt(t2, sizeof(t2), te > ts ? te - ts : 0));
-}
-
-static uint32_t fusion_group_of(const gpu_core_profile *r, uint32_t idx) {
-  for (uint32_t i = 0; i < r->nf; i++) {
-    if (idx >= r->f[i].start && idx < r->f[i].start + r->f[i].count) return i;
-  }
-  return NOT_RUN;
+          cat, tid, gpu_prof_us_fmt(t1, sizeof(t1), ts),
+          gpu_prof_us_fmt(t2, sizeof(t2), te > ts ? te - ts : 0));
 }
 
 const char *gpu_core_profile_trace(gpu_core_profile *r) {
@@ -2137,7 +2694,7 @@ const char *gpu_core_profile_trace(gpu_core_profile *r) {
 
   char t1[32];
   ProfStrBuf sb;
-  sb_init(&sb, 1536 + (size_t)(2 * r->nd + r->nb + r->nt) * 260);
+  sb_init(&sb, 2048 + (size_t)(2 * r->nd + r->nb + r->nt + r->nm + r->ng) * 240);
   sb_cat_cstr(&sb, "{\"traceEvents\":[\n");
 
   char pname[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 32];
@@ -2152,64 +2709,84 @@ const char *gpu_core_profile_trace(gpu_core_profile *r) {
   }
 
   trace_slice(&sb, r, NULL, "GPU.profile", "profile", TID_HOST, r->start, r->end);
-  sb_catf(&sb, "{\"dispatches\":%u,\"waits\":%u,\"transfers\":%u,\"clock\":\"%s\",\"fusion_suggestions\":%u}}",
+  sb_catf(&sb, "{\"dispatches\":%u,\"waits\":%u,\"transfers\":%u,\"clock\":\"%s\",\"fusion_suggestions\":%u,\"gc_count\":%u}}",
           (unsigned)r->nd, (unsigned)r->nb, (unsigned)r->nt, r->timestamps ? "gpu" : "cpu",
-          (unsigned)r->nf);
+          (unsigned)r->nf, (unsigned)r->ng);
 
   for (uint32_t i = 0; i < r->nd; i++) {
     const ProfDispatch *d = &r->d[i];
-    const char *src = source_of(r, d);
-    trace_slice(&sb, r, "record ", label_of(r, d), "record", TID_HOST, d->record_start, d->record_end);
+    const char *src = gpu_prof_source_of(r, d);
+    trace_slice(&sb, r, "record ", gpu_prof_label_of(r, d), "record", TID_HOST, d->record_start, d->record_end);
     if (d->batch == NOT_RUN) sb_cat_cstr(&sb, "{\"batch\":null");
     else sb_catf(&sb, "{\"batch\":%u", (unsigned)d->batch);
     sb_cat_cstr(&sb, ",\"source\":");
-    sb_json_str_or_null(&sb, src);
+    gpu_prof_sb_json_str_or_null(&sb, src);
     sb_catf(&sb, ",\"bytes\":%llu}}", (unsigned long long)d->bytes);
   }
   for (uint32_t i = 0; i < r->nt; i++) {
     trace_slice(&sb, r, NULL, "map", "transfer", TID_HOST, r->t[i].start, r->t[i].end);
     sb_catf(&sb, "{\"bytes\":%llu}}", (unsigned long long)r->t[i].bytes);
   }
+  for (uint32_t i = 0; i < r->ng; i++) {
+    const ProfGcEvent *g = &r->g[i];
+    const char *reason = g->retry ? "oom_retry" : "threshold";
+    char name[48];
+    snprintf(name, sizeof(name), "GC (%s)", reason);
+    uint64_t freed = g->bytes_before > g->bytes_after ? g->bytes_before - g->bytes_after : 0;
+    trace_slice(&sb, r, NULL, name, "gc", TID_HOST, g->start, g->end);
+    sb_catf(&sb, "{\"reason\":\"%s\",\"bytes_before\":%llu,\"bytes_after\":%llu,\"bytes_freed\":%llu,\"graveyard_bytes\":%llu}}",
+            reason, (unsigned long long)g->bytes_before, (unsigned long long)g->bytes_after,
+            (unsigned long long)freed, (unsigned long long)g->graveyard_bytes);
+  }
+  for (uint32_t i = 0; i < r->nm; i++) {
+    const ProfMemEvent *e = &r->m[i];
+    sb_catf(&sb, ",\n{\"name\":\"GPU Memory\",\"cat\":\"memory\",\"ph\":\"C\",\"pid\":1,\"tid\":%d,\"ts\":%s,\"args\":{\"live_bytes\":%llu,\"pool_bytes\":%llu}}",
+            TID_HOST, gpu_prof_us_fmt(t1, sizeof(t1), gpu_prof_since(r, e->time_ns)),
+            (unsigned long long)e->live_bytes, (unsigned long long)e->pool_bytes);
+  }
   for (uint32_t i = 0; i < r->nb; i++) {
     const ProfBatch *b = &r->b[i];
     char name[48];
-    snprintf(name, sizeof(name), "wait (%s)", reason_name(b->reason));
+    snprintf(name, sizeof(name), "wait (%s)", gpu_prof_reason_name(b->reason));
     trace_slice(&sb, r, NULL, name, "wait", TID_WAIT, b->start, b->end);
     sb_catf(&sb, "{\"reason\":\"%s\",\"batch\":%u,\"dispatches\":%u,\"gpu_us\":%s%s}}",
-            reason_name(b->reason), (unsigned)i, (unsigned)b->dispatches,
-            b->gpu ? us_fmt(t1, sizeof(t1), b->gpu_ns) : "null", b->failed ? ",\"failed\":true" : "");
+            gpu_prof_reason_name(b->reason), (unsigned)i, (unsigned)b->dispatches,
+            b->gpu ? gpu_prof_us_fmt(t1, sizeof(t1), b->gpu_ns) : "null",
+            b->failed ? ",\"failed\":true" : "");
   }
   for (uint32_t i = 0; i < r->nd; i++) {
     const ProfDispatch *d = &r->d[i];
     if (d->batch == NOT_RUN) continue;
     int bw_ok = 0, ratio_ok = 0;
-    double bw = dispatch_bw_gb_s(d, &bw_ok);
-    double ratio = ratio_to_peak(bw, bw_ok, r, &ratio_ok);
-    uint32_t fg = fusion_group_of(r, i);
-    trace_slice(&sb, r, NULL, label_of(r, d), "dispatch", TID_GPU, d->start, d->end);
+    double bw = gpu_prof_dispatch_bw(d, &bw_ok);
+    double ratio = gpu_prof_ratio_to_peak(bw, bw_ok, r, &ratio_ok);
+    uint32_t fg = gpu_prof_fusion_group_of(r, i);
+    trace_slice(&sb, r, NULL, gpu_prof_label_of(r, d), "dispatch", TID_GPU, d->start, d->end);
     sb_catf(&sb, "{\"batch\":%u,\"groups\":[%u,%u,%u],\"clock\":\"%s\",\"source\":",
             (unsigned)d->batch, (unsigned)d->groups[0], (unsigned)d->groups[1],
             (unsigned)d->groups[2], d->gpu ? "gpu" : "cpu");
-    sb_json_str_or_null(&sb, source_of(r, d));
+    gpu_prof_sb_json_str_or_null(&sb, gpu_prof_source_of(r, d));
     sb_catf(&sb, ",\"bytes\":%llu,\"bandwidth_gb_s\":", (unsigned long long)d->bytes);
-    sb_json_float_or_null(&sb, bw, bw_ok);
+    gpu_prof_sb_json_float_or_null(&sb, bw, bw_ok);
     sb_cat_cstr(&sb, ",\"bandwidth_ratio\":");
-    sb_json_float_or_null(&sb, ratio, ratio_ok);
+    gpu_prof_sb_json_float_or_null(&sb, ratio, ratio_ok);
+    sb_cat_cstr(&sb, ",\"bottleneck\":");
+    gpu_prof_sb_json_str_or_null(&sb, gpu_prof_bottleneck_name(d->bottleneck));
     if (fg != NOT_RUN) sb_catf(&sb, ",\"fusion_group\":%u", (unsigned)fg);
     sb_cat_cstr(&sb, "}}");
   }
 
   sb_cat_cstr(&sb, "\n],\"displayTimeUnit\":\"ns\",\"otherData\":{\"device\":");
-  sb_json_str(&sb, NULL, r->device);
+  gpu_prof_sb_json_str(&sb, NULL, r->device);
   sb_cat_cstr(&sb, ",\"clock\":");
-  sb_json_str(&sb, NULL, clock_words(r));
+  gpu_prof_sb_json_str(&sb, NULL, gpu_prof_clock_words(r));
   sb_cat_cstr(&sb, ",\"timestamp_period_ns\":");
-  sb_json_float_or_null(&sb, (double)r->period, prof_isfinite((double)r->period));
+  gpu_prof_sb_json_float_or_null(&sb, (double)r->period, gpu_prof_isfinite((double)r->period));
   sb_catf(&sb, ",\"timestamp_valid_bits\":%u,\"measured_bandwidth_gb_s\":",
           (unsigned)r->valid_bits);
-  sb_json_float_or_null(&sb, r->bw_gb_s, r->bw_valid);
+  gpu_prof_sb_json_float_or_null(&sb, r->bw_gb_s, r->bw_valid);
   sb_cat_cstr(&sb, ",\"measured_bandwidth_clock\":");
-  sb_json_str_or_null(&sb, r->bw_valid ? (r->bw_gpu ? "gpu" : "cpu") : NULL);
+  gpu_prof_sb_json_str_or_null(&sb, r->bw_valid ? (r->bw_gpu ? "gpu" : "cpu") : NULL);
 
   sb_cat_cstr(&sb, ",\"fusion_suggestions\":[");
   for (uint32_t i = 0; i < r->nf; i++) {
@@ -2219,36 +2796,50 @@ const char *gpu_core_profile_trace(gpu_core_profile *r) {
             (unsigned)fr->start, (unsigned)fr->count);
     for (uint32_t k = 0; k < fr->count; k++) {
       if (k > 0) sb_cat_cstr(&sb, ",");
-      sb_json_str(&sb, NULL, label_of(r, &r->d[fr->start + k]));
+      gpu_prof_sb_json_str(&sb, NULL, gpu_prof_label_of(r, &r->d[fr->start + k]));
     }
     sb_catf(&sb, "],\"batch\":%u,\"elements\":%llu,\"bytes\":",
             (unsigned)fr->batch, (unsigned long long)fr->elements);
     if (fr->bytes) sb_catf(&sb, "%llu", (unsigned long long)fr->bytes);
     else sb_cat_cstr(&sb, "null");
-    sb_catf(&sb, ",\"time_us\":%s,\"source\":", us_fmt(t1, sizeof(t1), fr->time_ns));
-    sb_json_str_or_null(&sb, source_of(r, &r->d[fr->start]));
+    sb_catf(&sb, ",\"time_us\":%s,\"source\":", gpu_prof_us_fmt(t1, sizeof(t1), fr->time_ns));
+    gpu_prof_sb_json_str_or_null(&sb, gpu_prof_source_of(r, &r->d[fr->start]));
     sb_cat_cstr(&sb, "}");
   }
 
-  sb_cat_cstr(&sb, "],\"performance_counters\":{\"supported\":");
+  sb_catf(&sb, "],\"memory\":{\"peak_bytes\":%llu,\"peak_live_bytes\":%llu,\"allocs\":%u,\"frees\":%u,\"pool_hits\":%u,\"pool_misses\":%u,\"gc_count\":%u,\"gc_total_us\":%s,\"gc_max_us\":%s}",
+          (unsigned long long)r->mem_peak_total, (unsigned long long)r->mem_peak_live,
+          (unsigned)r->mem_allocs, (unsigned)r->mem_frees,
+          (unsigned)r->mem_pool_hits, (unsigned)r->mem_pool_misses,
+          (unsigned)r->ng, gpu_prof_us_fmt(t1, sizeof(t1), r->gc_total_ns),
+          gpu_prof_us_fmt(pname, sizeof(pname), r->gc_max_ns));
+
+  sb_catf(&sb, ",\"roofline\":{\"available\":%s,\"memory_bound\":%u,\"launch_bound\":%u,\"compute_bound\":%u,\"unclassified\":%u}",
+          (r->bw_valid && r->bw_gb_s > 0.0) ? "true" : "false",
+          (unsigned)r->roof_counts[PROF_BOTTLENECK_MEMORY_BOUND],
+          (unsigned)r->roof_counts[PROF_BOTTLENECK_LAUNCH_BOUND],
+          (unsigned)r->roof_counts[PROF_BOTTLENECK_COMPUTE_BOUND],
+          (unsigned)r->roof_counts[PROF_BOTTLENECK_NONE]);
+
+  sb_cat_cstr(&sb, ",\"performance_counters\":{\"supported\":");
   sb_cat_cstr(&sb, r->counters_supported ? "true" : "false");
   sb_cat_cstr(&sb, ",\"extension\":\"VK_KHR_performance_query\",\"sampling\":false,\"reason\":");
-  sb_json_str_or_null(&sb, r->counters_reason);
+  gpu_prof_sb_json_str_or_null(&sb, r->counters_reason);
   sb_catf(&sb, ",\"count\":%u", (unsigned)r->ncounters);
   if (r->counters_supported && r->ncounters > 0) {
     sb_cat_cstr(&sb, ",\"counters\":[");
     for (uint32_t i = 0; i < r->ncounters; i++) {
       if (i > 0) sb_cat_cstr(&sb, ",");
       sb_catf(&sb, "{\"index\":%u,\"name\":", (unsigned)r->counters[i].index);
-      sb_json_str_or_null(&sb, r->counters[i].name);
+      gpu_prof_sb_json_str_or_null(&sb, r->counters[i].name);
       sb_cat_cstr(&sb, ",\"category\":");
-      sb_json_str_or_null(&sb, r->counters[i].category);
+      gpu_prof_sb_json_str_or_null(&sb, r->counters[i].category);
       sb_cat_cstr(&sb, ",\"unit\":");
-      sb_json_str_or_null(&sb, r->counters[i].unit);
+      gpu_prof_sb_json_str_or_null(&sb, r->counters[i].unit);
       sb_cat_cstr(&sb, ",\"scope\":");
-      sb_json_str_or_null(&sb, r->counters[i].scope);
+      gpu_prof_sb_json_str_or_null(&sb, r->counters[i].scope);
       sb_cat_cstr(&sb, ",\"storage\":");
-      sb_json_str_or_null(&sb, r->counters[i].storage);
+      gpu_prof_sb_json_str_or_null(&sb, r->counters[i].storage);
       sb_cat_cstr(&sb, "}");
     }
     sb_cat_cstr(&sb, "]");

@@ -171,8 +171,10 @@ module GPU
     ffi_func :gpu_core_profile_measured_bandwidth, [:ptr], :double
     ffi_func :gpu_core_profile_table,              [:ptr], :str
     ffi_func :gpu_core_profile_trace,              [:ptr], :str
+    ffi_func :gpu_core_profile_html,               [:ptr], :str
     ffi_func :gpu_core_profile_inspect,            [:ptr], :str
     ffi_func :gpu_core_profile_write_trace,        [:ptr, :str], :long
+    ffi_func :gpu_core_profile_write_html,         [:ptr, :str], :long
 
     ffi_func :gpu_core_profile_dispatch_count,               [:ptr], :long
     ffi_func :gpu_core_profile_dispatch_label,               [:ptr, :long], :str
@@ -186,6 +188,69 @@ module GPU
     ffi_func :gpu_core_profile_dispatch_bandwidth_gb_s,      [:ptr, :long], :double
     ffi_func :gpu_core_profile_dispatch_has_bandwidth_ratio, [:ptr, :long], :long
     ffi_func :gpu_core_profile_dispatch_bandwidth_ratio,     [:ptr, :long], :double
+    ffi_func :gpu_core_profile_dispatch_bottleneck,          [:ptr, :long], :str
+    ffi_func :gpu_core_profile_dispatch_hint,                [:ptr, :long], :str
+
+    ffi_func :gpu_core_profile_roofline_available,     [:ptr], :long
+    ffi_func :gpu_core_profile_roofline_bw_clock_gpu,  [:ptr], :long
+    ffi_func :gpu_core_profile_roofline_count,         [:ptr, :long], :long
+    ffi_func :gpu_core_profile_roofline_op_count,      [:ptr], :long
+    ffi_func :gpu_core_profile_roofline_op_label,      [:ptr, :long], :str
+    ffi_func :gpu_core_profile_roofline_op_calls,      [:ptr, :long], :long
+    ffi_func :gpu_core_profile_roofline_op_time_us,    [:ptr, :long], :double
+    ffi_func :gpu_core_profile_roofline_op_bytes,      [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_roofline_op_has_bw,     [:ptr, :long], :long
+    ffi_func :gpu_core_profile_roofline_op_bw_gb_s,    [:ptr, :long], :double
+    ffi_func :gpu_core_profile_roofline_op_has_ratio,  [:ptr, :long], :long
+    ffi_func :gpu_core_profile_roofline_op_ratio,      [:ptr, :long], :double
+    ffi_func :gpu_core_profile_roofline_op_bottleneck, [:ptr, :long], :str
+    ffi_func :gpu_core_profile_roofline_op_hint,       [:ptr, :long], :str
+
+    ffi_func :gpu_core_profile_mem_start_bytes,       [:ptr], :int64
+    ffi_func :gpu_core_profile_mem_end_bytes,         [:ptr], :int64
+    ffi_func :gpu_core_profile_mem_start_live_bytes,  [:ptr], :int64
+    ffi_func :gpu_core_profile_mem_end_live_bytes,    [:ptr], :int64
+    ffi_func :gpu_core_profile_mem_peak_bytes,        [:ptr], :int64
+    ffi_func :gpu_core_profile_mem_peak_live_bytes,   [:ptr], :int64
+    ffi_func :gpu_core_profile_mem_allocs,            [:ptr], :long
+    ffi_func :gpu_core_profile_mem_frees,             [:ptr], :long
+    ffi_func :gpu_core_profile_mem_alloc_bytes,       [:ptr], :int64
+    ffi_func :gpu_core_profile_mem_pool_hits,         [:ptr], :long
+    ffi_func :gpu_core_profile_mem_pool_misses,       [:ptr], :long
+    ffi_func :gpu_core_profile_mem_has_pool_hit_rate, [:ptr], :long
+    ffi_func :gpu_core_profile_mem_pool_hit_rate,     [:ptr], :double
+
+    ffi_func :gpu_core_profile_gc_count,           [:ptr], :long
+    ffi_func :gpu_core_profile_gc_total_us,        [:ptr], :double
+    ffi_func :gpu_core_profile_gc_max_us,          [:ptr], :double
+    ffi_func :gpu_core_profile_gc_reason,          [:ptr, :long], :str
+    ffi_func :gpu_core_profile_gc_start_us,        [:ptr, :long], :double
+    ffi_func :gpu_core_profile_gc_time_us,         [:ptr, :long], :double
+    ffi_func :gpu_core_profile_gc_bytes_before,    [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_gc_bytes_after,     [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_gc_bytes_freed,     [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_gc_buffers_freed,   [:ptr, :long], :long
+    ffi_func :gpu_core_profile_gc_graveyard_bytes, [:ptr, :long], :int64
+
+    ffi_func :gpu_core_profile_alloc_site_count,       [:ptr], :long
+    ffi_func :gpu_core_profile_alloc_site_source,      [:ptr, :long], :str
+    ffi_func :gpu_core_profile_alloc_site_allocs,      [:ptr, :long], :long
+    ffi_func :gpu_core_profile_alloc_site_total_bytes, [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_alloc_site_max_bytes,   [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_alloc_site_pool_hits,   [:ptr, :long], :long
+    ffi_func :gpu_core_profile_alloc_site_pool_misses, [:ptr, :long], :long
+
+    ffi_func :gpu_core_profile_mem_event_count,       [:ptr], :long
+    ffi_func :gpu_core_profile_mem_event_time_us,     [:ptr, :long], :double
+    ffi_func :gpu_core_profile_mem_event_kind,        [:ptr, :long], :str
+    ffi_func :gpu_core_profile_mem_event_bytes,       [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_mem_event_live_bytes,  [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_mem_event_pool_bytes,  [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_mem_event_total_bytes, [:ptr, :long], :int64
+    ffi_func :gpu_core_profile_mem_event_source,      [:ptr, :long], :str
+
+    ffi_func :gpu_core_profile_mem_warning_count, [:ptr], :long
+    ffi_func :gpu_core_profile_mem_warning,       [:ptr, :long], :str
 
     ffi_func :gpu_core_profile_fusion_count,    [:ptr], :long
     ffi_func :gpu_core_profile_fusion_start,    [:ptr, :long], :long
@@ -526,6 +591,7 @@ module GPU
                GPU::Native.gpu_core_profile_dispatch_bandwidth_gb_s(@handle, i) : nil
         ratio = GPU::Native.gpu_core_profile_dispatch_has_bandwidth_ratio(@handle, i) != 0 ?
                   GPU::Native.gpu_core_profile_dispatch_bandwidth_ratio(@handle, i) : nil
+        bn = GPU::Native.gpu_core_profile_dispatch_bottleneck(@handle, i)
         ary << {
           label: GPU::Native.gpu_core_profile_dispatch_label(@handle, i),
           source: GPU::Native.gpu_core_profile_dispatch_source(@handle, i),
@@ -539,7 +605,9 @@ module GPU
           ],
           bytes: GPU::Native.gpu_core_profile_dispatch_bytes(@handle, i),
           bandwidth_gb_s: bw,
-          bandwidth_ratio: ratio
+          bandwidth_ratio: ratio,
+          bottleneck: bn ? bn.to_sym : nil,
+          hint: GPU::Native.gpu_core_profile_dispatch_hint(@handle, i)
         }
         i += 1
       end
@@ -670,6 +738,138 @@ module GPU
       raise ArgumentError, "string contains null byte" if path.include?("\0")
       GPU.raise_last if GPU::Native.gpu_core_profile_write_trace(@handle, path) != 0
       path
+    end
+
+    def html
+      s = GPU::Native.gpu_core_profile_html(@handle)
+      GPU.raise_last if s == nil
+      s
+    end
+
+    def write_html(path)
+      unless path.is_a?(String)
+        raise TypeError, "GPU::Profile#write_html expects a String, got #{path.class}"
+      end
+      raise ArgumentError, "string contains null byte" if path.include?("\0")
+      GPU.raise_last if GPU::Native.gpu_core_profile_write_html(@handle, path) != 0
+      path
+    end
+
+    def roofline
+      avail = GPU::Native.gpu_core_profile_roofline_available(@handle) != 0
+      nops = GPU::Native.gpu_core_profile_roofline_op_count(@handle)
+      ops = []
+      i = 0
+      while i < nops
+        bn = GPU::Native.gpu_core_profile_roofline_op_bottleneck(@handle, i)
+        ops << {
+          label: GPU::Native.gpu_core_profile_roofline_op_label(@handle, i),
+          count: GPU::Native.gpu_core_profile_roofline_op_calls(@handle, i),
+          time_us: GPU::Native.gpu_core_profile_roofline_op_time_us(@handle, i),
+          bytes: GPU::Native.gpu_core_profile_roofline_op_bytes(@handle, i),
+          bandwidth_gb_s: GPU::Native.gpu_core_profile_roofline_op_has_bw(@handle, i) != 0 ?
+            GPU::Native.gpu_core_profile_roofline_op_bw_gb_s(@handle, i) : nil,
+          bandwidth_ratio: GPU::Native.gpu_core_profile_roofline_op_has_ratio(@handle, i) != 0 ?
+            GPU::Native.gpu_core_profile_roofline_op_ratio(@handle, i) : nil,
+          bottleneck: bn ? bn.to_sym : nil,
+          hint: GPU::Native.gpu_core_profile_roofline_op_hint(@handle, i)
+        }
+        i += 1
+      end
+      {
+        available: avail,
+        measured_bandwidth_gb_s: avail ? GPU::Native.gpu_core_profile_measured_bandwidth(@handle) : nil,
+        measured_bandwidth_clock: avail ?
+          (GPU::Native.gpu_core_profile_roofline_bw_clock_gpu(@handle) != 0 ? :gpu : :cpu) : nil,
+        summary: {
+          memory_bound: GPU::Native.gpu_core_profile_roofline_count(@handle, 1),
+          launch_bound: GPU::Native.gpu_core_profile_roofline_count(@handle, 2),
+          compute_bound: GPU::Native.gpu_core_profile_roofline_count(@handle, 3),
+          unclassified: GPU::Native.gpu_core_profile_roofline_count(@handle, 0)
+        },
+        operations: ops
+      }
+    end
+
+    def memory
+      ng = GPU::Native.gpu_core_profile_gc_count(@handle)
+      gcs = []
+      i = 0
+      while i < ng
+        gcs << {
+          reason: GPU::Native.gpu_core_profile_gc_reason(@handle, i).to_sym,
+          start_us: GPU::Native.gpu_core_profile_gc_start_us(@handle, i),
+          time_us: GPU::Native.gpu_core_profile_gc_time_us(@handle, i),
+          bytes_before: GPU::Native.gpu_core_profile_gc_bytes_before(@handle, i),
+          bytes_after: GPU::Native.gpu_core_profile_gc_bytes_after(@handle, i),
+          bytes_freed: GPU::Native.gpu_core_profile_gc_bytes_freed(@handle, i),
+          buffers_freed: GPU::Native.gpu_core_profile_gc_buffers_freed(@handle, i),
+          graveyard_bytes: GPU::Native.gpu_core_profile_gc_graveyard_bytes(@handle, i)
+        }
+        i += 1
+      end
+
+      ns = GPU::Native.gpu_core_profile_alloc_site_count(@handle)
+      sites = []
+      i = 0
+      while i < ns
+        sites << {
+          source: GPU::Native.gpu_core_profile_alloc_site_source(@handle, i),
+          count: GPU::Native.gpu_core_profile_alloc_site_allocs(@handle, i),
+          total_bytes: GPU::Native.gpu_core_profile_alloc_site_total_bytes(@handle, i),
+          max_bytes: GPU::Native.gpu_core_profile_alloc_site_max_bytes(@handle, i),
+          pool_hits: GPU::Native.gpu_core_profile_alloc_site_pool_hits(@handle, i),
+          pool_misses: GPU::Native.gpu_core_profile_alloc_site_pool_misses(@handle, i)
+        }
+        i += 1
+      end
+
+      nm = GPU::Native.gpu_core_profile_mem_event_count(@handle)
+      tl = []
+      i = 0
+      while i < nm
+        tl << {
+          time_us: GPU::Native.gpu_core_profile_mem_event_time_us(@handle, i),
+          kind: GPU::Native.gpu_core_profile_mem_event_kind(@handle, i).to_sym,
+          bytes: GPU::Native.gpu_core_profile_mem_event_bytes(@handle, i),
+          live_bytes: GPU::Native.gpu_core_profile_mem_event_live_bytes(@handle, i),
+          pool_bytes: GPU::Native.gpu_core_profile_mem_event_pool_bytes(@handle, i),
+          total_bytes: GPU::Native.gpu_core_profile_mem_event_total_bytes(@handle, i),
+          source: GPU::Native.gpu_core_profile_mem_event_source(@handle, i)
+        }
+        i += 1
+      end
+
+      nw = GPU::Native.gpu_core_profile_mem_warning_count(@handle)
+      warns = []
+      i = 0
+      while i < nw
+        warns << GPU::Native.gpu_core_profile_mem_warning(@handle, i)
+        i += 1
+      end
+
+      {
+        start_bytes: GPU::Native.gpu_core_profile_mem_start_bytes(@handle),
+        end_bytes: GPU::Native.gpu_core_profile_mem_end_bytes(@handle),
+        start_live_bytes: GPU::Native.gpu_core_profile_mem_start_live_bytes(@handle),
+        end_live_bytes: GPU::Native.gpu_core_profile_mem_end_live_bytes(@handle),
+        peak_bytes: GPU::Native.gpu_core_profile_mem_peak_bytes(@handle),
+        peak_live_bytes: GPU::Native.gpu_core_profile_mem_peak_live_bytes(@handle),
+        allocs: GPU::Native.gpu_core_profile_mem_allocs(@handle),
+        frees: GPU::Native.gpu_core_profile_mem_frees(@handle),
+        alloc_bytes: GPU::Native.gpu_core_profile_mem_alloc_bytes(@handle),
+        pool_hits: GPU::Native.gpu_core_profile_mem_pool_hits(@handle),
+        pool_misses: GPU::Native.gpu_core_profile_mem_pool_misses(@handle),
+        pool_hit_rate: GPU::Native.gpu_core_profile_mem_has_pool_hit_rate(@handle) != 0 ?
+          GPU::Native.gpu_core_profile_mem_pool_hit_rate(@handle) : nil,
+        gc_count: ng,
+        gc_total_us: GPU::Native.gpu_core_profile_gc_total_us(@handle),
+        gc_max_us: GPU::Native.gpu_core_profile_gc_max_us(@handle),
+        gc_events: gcs,
+        alloc_sites: sites,
+        timeline: tl,
+        warnings: warns
+      }
     end
 
     def inspect

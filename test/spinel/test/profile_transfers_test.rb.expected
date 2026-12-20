@@ -9,5 +9,15 @@ true
 == write_trace
 true
 true
+== memory & write_html
+true
+true
+true
+true
+true
+true
+true
+true
+true
 == finalizer cleanup
 false

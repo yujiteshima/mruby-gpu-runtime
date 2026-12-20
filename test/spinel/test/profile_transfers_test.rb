@@ -35,7 +35,31 @@ ensure
   File.delete(path) if File.exist?(path)
 end
 
+puts "== memory & write_html"
+mem_prof = GPU.profile do
+  b1 = TestBuffer.new(4096, GPU::Native::GPU_CORE_DTYPE_FLOAT32, 1024)
+  b2 = TestBuffer.new(8192, GPU::Native::GPU_CORE_DTYPE_FLOAT32, 2048)
+  b1 = b2 = nil
+end
+m = mem_prof.memory
+puts m[:allocs] >= 2
+puts m[:alloc_bytes] >= 12288
+puts m[:peak_bytes] >= m[:peak_live_bytes]
+puts m[:timeline].size >= 2
+puts mem_prof.table.include?("memory & GC:")
+hpath = "spinel_profile_report_test.html"
+begin
+  ret = mem_prof.write_html(hpath)
+  puts ret == hpath
+  hcontent = File.read(hpath)
+  puts hcontent == mem_prof.html
+  puts hcontent.start_with?("<!DOCTYPE html>")
+  puts !hcontent.include?("<script src") && !hcontent.include?("<link ") && !hcontent.include?("https://")
+ensure
+  File.delete(hpath) if File.exist?(hpath)
+end
+
 puts "== finalizer cleanup"
-prof = nil
+prof = mem_prof = nil
 GC.start
 puts GPU.profiling?
