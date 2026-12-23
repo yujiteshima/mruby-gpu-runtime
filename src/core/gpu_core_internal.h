@@ -32,13 +32,34 @@ typedef struct GpuLayout {
   struct GpuLayout *next;
 } GpuLayout;
 
+/* ---- Handles that outlive their device ----
+ *
+ * gpu_core_shutdown() destroys the device, and the next function that needs
+ * one starts another: closing one mrb_state shuts the device down for the
+ * states that are still open, and their next GPU operation starts it again.
+ * A buffer or a pipeline made before the shutdown is still its owner's then,
+ * who may use it, and releases it whenever its GC runs.
+ *
+ * g_ctx.generation tells the devices apart. It grows by one when a device
+ * starts and by one when it goes, so it names one device while the core runs
+ * and none while it is down. Every GpuBuffer and GpuPipeline records it when
+ * it is created, and one with another number is not of the device that runs.
+ * Its Vulkan objects went with its own device (gpu_buffers_shutdown,
+ * gpu_pipelines_shutdown), so a release frees its host memory and touches
+ * nothing else: not the pool, not the batch, no count. What a buffer was
+ * created with, and its tag, are host memory too, and can still be asked for.
+ * Whatever needs the device refuses the handle with GPU_CORE_ERROR, and says
+ * this: */
+#define GPU_BEFORE_SHUTDOWN "it was created before the last gpu_core_shutdown()"
+
 /* ---- GPU Buffer ----
  *
  * The struct behind the buffer handle (gpu_core_buffer, which the gpu_rt_
  * API calls gpu_rt_buffer). */
 typedef struct gpu_rt_buffer {
-  VkBuffer buffer;
+  VkBuffer buffer;     /* this and `memory` are VK_NULL_HANDLE once the device is gone */
   VkDeviceMemory memory;
+  uint64_t generation; /* the device that `buffer` and `memory` are on; see above */
   VkDeviceSize bytes;  /* bytes allocated and bound: size rounded up to 4, or 4 when size is 0 */
   uint32_t epoch;      /* batch this buffer was last bound in (0 = never); see gpu_dispatch_pipeline */
   VkDeviceSize size;   /* bytes the creator asked for */
@@ -55,6 +76,7 @@ typedef struct gpu_rt_buffer {
   int stress_freed;         /* the stress switch's collection released it: its device buffer
                              * goes back to the device, not to the pool (gpu_buffer.c) */
   uint64_t id;              /* unique per creation, for profiler dependency tracking */
+  struct gpu_rt_buffer *prev, *next;  /* the buffers in use (gpu_buffer.c) */
 } GpuBuffer;
 
 /* Descriptor sets the pool holds. A batch that needs more is flushed early,
@@ -125,6 +147,7 @@ typedef struct {
   uint32_t push_scratch_cap;              /* see the second push in gpu_dispatch_pipeline */
   int initialized;
   int init_failed;          /* a previous gpu_init failed; do not retry */
+  uint64_t generation;      /* which device runs; see "Handles that outlive their device" */
 
   /* ---- Deferred submission (see gpu_dispatch_pipeline / gpu_flush) ----
    *
@@ -313,6 +336,16 @@ VkDeviceSize gpu_storage_buffer_max(void);
  * (gpu_buffer.c). */
 void       gpu_buffer_free_now(GpuBuffer *buf, int reuse);
 
+/* NULL when `buf` is on the device that runs, else why it is not, to end a
+ * message with: it is of an earlier device, or it has been freed, which only
+ * the stress switch shows. */
+const char *gpu_buffer_gone(const GpuBuffer *buf);
+
+/* Give the memory of every buffer in use back to the device. Called by
+ * gpu_shutdown before the device goes. The structs stay: their owners still
+ * have the handles, and a release then frees them. */
+void       gpu_buffers_shutdown(void);
+
 /* Free the structs that the stress switch kept. gpu_shutdown calls it after
  * it has freed the graveyard; a buffer released after the shutdown frees its
  * struct at once (gpu_core_buffer_release). */
@@ -340,6 +373,7 @@ void       gpu_memory_pool_clear(void);
 typedef struct GpuPipeline {
   VkPipeline pipeline;       /* VK_NULL_HANDLE once the device is gone */
   const GpuLayout *layout;   /* NULL once the device is gone */
+  uint64_t   generation;     /* the device that both are on */
   uint32_t  *spirv;          /* the code this was created from, for the compare */
   size_t     spirv_size;     /* bytes */
   uint64_t   hash;           /* of the code and the layout */

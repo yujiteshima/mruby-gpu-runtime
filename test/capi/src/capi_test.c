@@ -741,9 +741,9 @@ static mrb_value t_raise_error(mrb_state *mrb, mrb_value self) {
  * this one as it was: the GC that the runtime starts, and the profiler.
  *
  * Closing a state also shuts the device down, as the runtime has always done,
- * and the final function of this gem releases the pipelines above. So call it
- * only while this state holds nothing on the device: no buffer, no pipeline,
- * nothing recorded. */
+ * and the final function of this gem releases the pipelines above. What this
+ * state has recorded is dropped then, and its buffers and pipelines have no
+ * device any more: using one raises GPU::Error. */
 static mrb_value t_open_and_close_state(mrb_state *mrb, mrb_value self) {
   mrb_state *other = mrb_open();
   if (!other) mrb_raise(mrb, E_RUNTIME_ERROR, "mrb_open failed");

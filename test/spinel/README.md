@@ -11,6 +11,7 @@ Its output must equal its `test/*.rb.expected`, byte for byte.
 | `buffers_test.rb` | Buffers through `GPU::Native`: shape, dtype, tag, bytes in and out, the errors of the core, the pool |
 | `collect_test.rb` | The collect hook: 4,000 buffers that nothing holds, with a collection every 16, and `GPU.memory_limit` |
 | `dangling_test.rb` | A handle used after its buffer was freed: with the stress switch it must not read the buffer created next |
+| `restart_test.rb` | Buffers that outlive their device: after the core has shut down and started again, it refuses to use them, and releasing them leaves nothing on the new device |
 | `storage_limit_test.rb` | The largest storage buffer: with the limit lowered, a storage buffer one word larger is refused when it is created, and `GPU.info` reports the limit |
 
 This directory is a spin application, because `spin test` runs the programs
@@ -58,7 +59,7 @@ also collects before every creation of a buffer, so a binding that leaves an
 array in use unreachable fails at once (README.md, "Memory and the GC"):
 
 ```sh
-GPU_CORE_GC_STRESS=1 spin test    # 4/4 passed, 1 skipped
+GPU_CORE_GC_STRESS=1 spin test    # 8/8 passed, 1 skipped
 ```
 
 The programs print the same with it, except `collect_test.rb`, which counts

@@ -392,6 +392,7 @@ gpu_core_pipeline *gpu_core_pipeline_create(const void *spirv, size_t spirv_size
                            VK_ERROR_OUT_OF_HOST_MEMORY);
   }
   memcpy(words, spirv, spirv_size);
+  e->generation = g_ctx.generation;
   e->layout = l;
   e->spirv = words;
   e->spirv_size = spirv_size;
@@ -419,7 +420,9 @@ void gpu_core_pipeline_release(gpu_core_pipeline *p) {
   GpuPipeline *e = p->shared;
   handle_free(p);
   if (--e->refs > 0) return;             /* other handles share it */
-  if (e->pipeline == VK_NULL_HANDLE) {   /* the device went first (gpu_pipelines_shutdown) */
+  if (e->generation != g_ctx.generation) {
+    /* The device went first, and the rest with it (gpu_pipelines_shutdown).
+     * Another device may run now, whose cache this was never in. */
     free(e);
     return;
   }
@@ -482,6 +485,12 @@ static long check_buffers(const char *label, const char *kind,
       return gpu_core_fail(GPU_CORE_ARGUMENT, "gpu_rt_dispatch(%s): binding %lld has no buffer",
                            label, (long long)(uint32_t)(first + i));
     }
+    const char *gone = gpu_buffer_gone(buffers[i]);
+    if (gone) {
+      return gpu_core_fail(GPU_CORE_ERROR,
+        "gpu_rt_dispatch(%s): the buffer at binding %lld is gone: %s",
+        label, (long long)(uint32_t)(first + i), gone);
+    }
     if (!(buffers[i]->usage & usage)) {
       return gpu_core_fail(GPU_CORE_ARGUMENT,
         "gpu_rt_dispatch(%s): the buffer at binding %lld was not created with %s",
@@ -497,6 +506,10 @@ long gpu_core_dispatch(const gpu_core_dispatch_desc *d) {
   GpuPipeline *e = p->shared;
   const char *label = d->label ? d->label : (p->label ? p->label : "unnamed");
 
+  if (g_ctx.initialized && e->generation != g_ctx.generation) {
+    return gpu_core_fail(GPU_CORE_ERROR,
+      "gpu_rt_dispatch(%s): the pipeline is gone: " GPU_BEFORE_SHUTDOWN, label);
+  }
   if (e->pipeline == VK_NULL_HANDLE || !g_ctx.initialized) {
     return gpu_core_fail(GPU_CORE_ERROR,
       "gpu_rt_dispatch(%s): the pipeline was released, or the device is gone", label);

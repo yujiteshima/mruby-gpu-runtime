@@ -101,6 +101,19 @@ env:
   # core to link.
   CORE_LIBRARIES: vulkan
 
+  # The core's own tests: C programs, as file patterns relative to the
+  # repository root, separated by spaces. The "Build the core alone" job
+  # builds each with CORE_SOURCES and CORE_LIBRARIES and nothing else, under
+  # AddressSanitizer and UndefinedBehaviorSanitizer, and runs it on lavapipe,
+  # once by itself and once under Khronos's validation layer. The program must
+  # print "ALL TESTS PASSED" and exit with status 0 (a memory error or a leak
+  # that the sanitizers find changes the status), and the layer must report
+  # nothing. With GC_STRESS, it runs both once more with GPU_CORE_GC_STRESS=1.
+  # It fails if a pattern matches nothing.
+  #
+  # Leave it empty (CORE_TESTS: '') when there are none.
+  CORE_TESTS: test/core/*_test.c
+
   # The binding for Spinel: the directory, relative to the repository root, of
   # the spin application whose test/*.rb programs the "spin test" job runs.
   # Its spin.toml names this checkout as a path dependency, and each program
@@ -132,7 +145,7 @@ env:
   # the host record of every freed buffer is kept, overwritten, so a handle
   # used after its buffer was freed does not read the next buffer (README.md,
   # "Memory and the GC"). With 'true', this gem's own suite runs a second time
-  # with it, and so does `spin test` when SPIN_TEST_DIR is set. A test that
+  # with it, and so do `spin test` and CORE_TESTS when they are set. A test that
   # counts the core's collections or the pool's hits cannot expect the same
   # numbers then: it checks less, or a Spinel program skips itself (exit
   # status 77) with a reason that names GPU_CORE_GC_STRESS.
@@ -308,7 +321,8 @@ jobs:
   # The core is plain C (CORE_SOURCES). This job builds it with nothing of
   # mruby: each file compiles with -Wall -Werror and no mruby include path,
   # with gcc and with clang, and with CORE_LIBRARIES the objects link into a
-  # program by themselves.
+  # program by themselves. Then the core's own tests (CORE_TESTS) run on
+  # lavapipe.
   core:
     name: Build the core alone (${{ matrix.cc }})
     runs-on: ubuntu-24.04
@@ -346,6 +360,7 @@ jobs:
             while IFS= read -r file; do files+=("$file"); done <<< "$matched"
           done
           includes=$(for file in "${files[@]}"; do dirname "$file"; done | sort -u | sed 's/^/-I/')
+          printf '%s\n' "${files[@]}" > "$RUNNER_TEMP/core-files"   # for the core's tests below
           mkdir -p "$RUNNER_TEMP/core"
           failed=0
           for file in "${files[@]}"; do
@@ -368,6 +383,70 @@ jobs:
           libraries=$(for library in $CORE_LIBRARIES; do echo "-l$library"; done)
           "$CC" "$RUNNER_TEMP/core-main.c" "$RUNNER_TEMP"/core/*.o $libraries -o "$RUNNER_TEMP/core-alone"
           echo "linked: the core with $libraries"
+
+      - name: Install Mesa lavapipe and the validation layer
+        if: env.CORE_SOURCES != '' && env.CORE_TESTS != ''
+        shell: bash
+        run: |
+          # libclang-rt-dev has the sanitizers of clang; gcc brings its own.
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers vulkan-validationlayers vulkan-tools libclang-rt-dev
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          echo "VK_ICD_FILENAMES=$VK_ICD_FILENAMES" >> "$GITHUB_ENV"
+          vulkaninfo --summary | grep -E 'deviceName|driverName'
+          # The loader leaves out a layer that it does not find, and the runs
+          # under it would then check nothing. So this fails without it.
+          vulkaninfo --summary | grep VK_LAYER_KHRONOS_validation
+
+      - name: Run the core's tests
+        if: env.CORE_SOURCES != '' && env.CORE_TESTS != ''
+        shell: bash
+        run: |
+          mapfile -t sources < "$RUNNER_TEMP/core-files"
+          includes=$(for file in "${sources[@]}"; do dirname "$file"; done | sort -u | sed 's/^/-I/')
+          libraries=$(for library in $CORE_LIBRARIES; do echo "-l$library"; done)
+          stresses=(0)
+          if [ "$GC_STRESS" = true ]; then stresses+=(1); fi
+          set -f; patterns=($CORE_TESTS); set +f
+          runs=0
+          failed=0
+          for pattern in "${patterns[@]}"; do
+            matched=$(compgen -G "$pattern" || true)
+            if [ -z "$matched" ]; then
+              echo "::error::CORE_TESTS: no file matches $pattern"
+              exit 1
+            fi
+            while IFS= read -r file; do
+              program="$RUNNER_TEMP/$(basename "$file" .c)"
+              if ! "$CC" -std=gnu99 -O1 -g -Wall -Werror \
+                     -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+                     $includes "$file" "${sources[@]}" $libraries -o "$program"; then
+                echo "::error file=$file::$file does not build with the core alone and $CC"
+                failed=$((failed + 1))
+                continue
+              fi
+              for stress in "${stresses[@]}"; do
+                for layer in '' VK_LAYER_KHRONOS_validation; do
+                  how="$CC, GPU_CORE_GC_STRESS=$stress, ${layer:-no layer}"
+                  echo "== $file ($how)"
+                  log="$RUNNER_TEMP/core-test.log"
+                  status=0
+                  GPU_CORE_GC_STRESS=$stress VK_INSTANCE_LAYERS=$layer timeout 120 "$program" > "$log" 2>&1 || status=$?
+                  cat "$log"
+                  runs=$((runs + 1))
+                  if [ "$status" -ne 0 ] || ! grep -qx 'ALL TESTS PASSED' "$log"; then
+                    echo "::error file=$file::$file fails with status $status ($how)"
+                    failed=$((failed + 1))
+                  elif grep -qE 'Validation (Error|Warning)' "$log"; then
+                    echo "::error file=$file::the validation layer reports errors in $file ($how)"
+                    failed=$((failed + 1))
+                  fi
+                done
+              done
+            done <<< "$matched"
+          done
+          echo "The core's tests, $CC: $runs runs, $failed failed" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failed" -eq 0 ]
 
   # The binding for Spinel, on lavapipe: `spin test` in SPIN_TEST_DIR, with
   # Spinel built at SPINEL_COMMIT. spin compiles the core from this checkout
