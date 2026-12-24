@@ -3,6 +3,6 @@
 # section 2, and README.md, "The Spinel form".
 [package]
 name = "gpu_runtime"
-version = "0.1.0"
+version = "0.2.0"
 sources = ["src/core/*.c"]
 exclude = ["src/*.c"]        # the binding for mruby: without this line spin warns about each file

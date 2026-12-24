@@ -1,7 +1,7 @@
 MRuby::Gem::Specification.new('mruby-gpu-runtime') do |spec|
   spec.license = 'MIT'
   spec.authors = 'Yuji Teshima'
-  spec.version = '0.1.0'
+  spec.version = '0.2.0'
   spec.summary = 'Vulkan Compute runtime shared by mruby GPU gems: device, buffers, batched dispatch'
 
   # Only dependency is the Vulkan loader.
