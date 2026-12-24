@@ -6,14 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 While the version is `0.x`, the C API (`include/gpu_runtime.h` and
 `src/core/gpu_core.h`) may change between releases.
 
-The annotated tag `v0.1.0` already exists on commit `6cb106b` (tagged
-2026-12-02). `mrbgem.rake` and `spin.toml` remain at `0.1.0` on `main`; changes
-merged after `v0.1.0` are collected under `[Unreleased]` as a candidate for
-`0.2.0` once the maintainer reviews and tags a release.
+## [0.2.0] - 2026-12-24
 
-## [Unreleased]
-
-Changes merged to `main` after tag `v0.1.0` (`6cb106b`), candidate for `0.2.0`.
+Release of the Ruby Association Grant 2026 runtime architecture: plain-C core,
+Spinel packaging, GC-aware buffer pool, full roofline/HTML/diff profiler in both
+mruby and Spinel, bilingual NumPy/CuPy & gem authoring guides, and standalone
+core restart safety tests.
 
 ### Added
 
@@ -44,6 +42,23 @@ Changes merged to `main` after tag `v0.1.0` (`6cb106b`), candidate for `0.2.0`.
   `GPU.measure_bandwidth` / `GPU.measured_bandwidth`, per-dispatch `:bytes`,
   `:bandwidth_gb_s`, and `:bandwidth_ratio`, and `GPU.counters` for inspecting
   `VK_KHR_performance_query` availability (#42).
+- Bilingual full NumPy/CuPy mapping guides (`docs/numpy-mapping.md` and
+  `docs/numpy-mapping.ja.md`) covering all five mruby GPU gems, kept synchronized
+  through `v0.2.0` (#43, #52, #53, #54).
+- Bilingual GPU gem authoring guide (`docs/writing-a-gpu-gem.md` and `.ja.md`)
+  and CI-tested minimal sample gem (`examples/mruby-gpu-minimal`) (#45), plus
+  release & `mruby/mgem-list` documentation (#44).
+- Spinel profiler support (`GPU.profile`, `GPU::Profile`, `GPU.benchmark`,
+  `GPU.measure_bandwidth`, `GPU.counters`) sharing the plain-C core profiler
+  engine with mruby (#49).
+- Self-contained single-file HTML profiler report (`prof.html`,
+  `prof.write_html`), measured-bandwidth roofline bottleneck classification
+  (`prof.roofline`: `:memory_bound`, `:launch_bound`, `:compute_bound`), and
+  memory/GC/pool/allocation-site diagnostics (`prof.memory`) (#50).
+- Versioned JSON profile snapshots (`prof.to_json`, `prof.write_json`,
+  `GPU::Profile.from_json`, `GPU::Profile.load_json`, schema
+  `mruby-gpu-profile/1`) and before/after or cross-device comparison via
+  `GPU::Profile.diff(before, after)` (#51).
 - Tests of the C core on its own (`test/core/`), which CI runs on lavapipe under
   AddressSanitizer, UndefinedBehaviorSanitizer and the Vulkan validation layer
   (`CORE_TESTS` in the CI template) (#55).
@@ -64,6 +79,8 @@ Changes merged to `main` after tag `v0.1.0` (`6cb106b`), candidate for `0.2.0`.
   lands nearly `2^64` ticks after the start (#38).
 - Range-check `ticks_ns` before converting `double` to `uint64_t` in the
   profiler (#41).
+- Stabilized the `:compute_bound` roofline test on slow arm64 lavapipe runners
+  (#52).
 - A buffer that outlives its device no longer reaches the next one. Releasing it
   after `gpu_core_shutdown()` and a new start put it in the new device's pool or
   destroyed it there, which crashed on lavapipe, and made the counts of
@@ -106,5 +123,5 @@ CI.
 - Removed `gpu_runtime_legacy.h`, moving internal declarations into
   `src/gpu_internal.h` (#17).
 
-[Unreleased]: https://github.com/yujiteshima/mruby-gpu-runtime/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/yujiteshima/mruby-gpu-runtime/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yujiteshima/mruby-gpu-runtime/releases/tag/v0.1.0

@@ -36,10 +36,8 @@ Field check against `mruby/mgem-list`'s `README.md` format:
 
 ## Submission steps (for the maintainer)
 
-1. Confirm the release state first: `v0.1.0` already points to `6cb106b`. If
-   you want `mgem-list` users pulling `main` to have a matching tag, decide
-   whether to cut `v0.2.0` (with matching `mrbgem.rake` / `spin.toml` versions
-   and a GitHub Release) before or alongside submitting the listing.
+1. Confirm the release state first: `v0.2.0` is tagged on `main` (with matching
+   `mrbgem.rake` and `spin.toml` versions; `v0.1.0` remains at `6cb106b`).
 2. Fork [`mruby/mgem-list`](https://github.com/mruby/mgem-list) (or update your
    existing fork from `upstream/master`).
 3. Add the YAML above as `mruby-gpu-runtime.gem` at the root of the fork.

@@ -9,7 +9,7 @@
 The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buffers and their memory, the descriptor layouts, pipeline creation, and the deferred batch that records dispatches and submits them once. So do the `GPU` module functions about the device and the batch: `GPU.info`, `GPU.device_name`, `GPU.sync`, `GPU.pending`, `GPU.sync_mode` and `GPU.memory`.
 
 - The C API is `include/gpu_runtime.h` (backed by the plain C core in `src/core/gpu_core.h`): opaque handles for the context, buffers and pipelines, and functions that start with `gpu_rt_`. It is at API version 0.1 and **may change during `0.x`**; see [Writing a gem on the C API](#writing-a-gem-on-the-c-api).
-- Release history is tracked in [`CHANGELOG.md`](CHANGELOG.md) (`v0.1.0` is tagged at `6cb106b`; post-`v0.1.0` changes are under `[Unreleased]`). Draft `mruby/mgem-list` registration details are in [`docs/mgem-list.md`](docs/mgem-list.md).
+- Release history is tracked in [`CHANGELOG.md`](CHANGELOG.md) (`v0.2.0` pending tag; `v0.1.0` tagged at `6cb106b`). Draft `mruby/mgem-list` registration details are in [`docs/mgem-list.md`](docs/mgem-list.md).
 - A pipeline's layout is described by value: the number of storage buffers, the number of uniform buffers and the size of the push constants, up to what the device allows (`gpu_rt_context_limits`).
 - Pipelines are cached. The same SPIR-V with the same layout is compiled once, however many times it is asked for.
 - Each buffer has a `VkDeviceMemory` of its own. A freed buffer waits in a pool, and the next buffer of its size takes it, so a loop that makes the same temporaries in every round stops asking the device for memory; see [The buffer pool](#the-buffer-pool).
