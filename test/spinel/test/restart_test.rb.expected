@@ -1,0 +1,16 @@
+== the core goes down
+3 in use, 0 in the pool, 0 taken from it
+GPU::Error: mapping a buffer: the device is gone
+started: 0
+== and starts again
+started: 1
+1 in use, 0 in the pool, 0 taken from it
+GPU::Error: mapping a buffer: the buffer is gone: it was created before the last gpu_core_shutdown()
+GPU::Error: syncing a buffer: the buffer is gone: it was created before the last gpu_core_shutdown()
+4096
+== what is left of the first device is released
+1 in use, 0 in the pool, 0 taken from it
+2 in use, 0 in the pool, 0 taken from it
+== and the new device works
+1 1
+2 2

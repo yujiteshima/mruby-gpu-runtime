@@ -353,13 +353,15 @@ void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
 }
 
 /* Closing a state shuts the device down, as the runtime has always done, even
- * while another state is open: that state must then hold nothing on the
- * device. The hooks stay. They are the same functions for every state, and the
- * states still open need them: without them a state would get no GC when a
- * buffer does not fit, and GPU.profile would have nothing to record with. Only
- * the state that closes is forgotten, so that the collect hook never runs the
- * GC of a state that is gone. The next buffer that another state asks for sets
- * it again (gpu_rt_buffer_create). */
+ * while another state is open. The buffers and the pipelines of that state
+ * have no device then, and its next GPU operation starts a new one: using them
+ * raises GPU::Error, and its GC frees them (src/core/gpu_core_internal.h,
+ * "Handles that outlive their device"). The hooks stay. They are the same
+ * functions for every state, and the states still open need them: without them
+ * a state would get no GC when a buffer does not fit, and GPU.profile would
+ * have nothing to record with. Only the state that closes is forgotten, so
+ * that the collect hook never runs the GC of a state that is gone. The next
+ * buffer that another state asks for sets it again (gpu_rt_buffer_create). */
 void mrb_mruby_gpu_runtime_gem_final(mrb_state *mrb) {
   gpu_core_shutdown();   /* calls the profiler's shutdown hook */
   if (g_mrb == mrb) g_mrb = NULL;

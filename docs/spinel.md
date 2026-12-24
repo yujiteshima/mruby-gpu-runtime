@@ -189,7 +189,7 @@ A buffer that a core makes for itself (the partial sums of `sum`) is released by
 
 The same holds for the other handles: a kernel (`gpu_kn_release`) and a camera (`gpu_cam_close`).
 
-**Shutdown.** In mruby the gems' final functions run in order, and the runtime's is last. Spinel has no such order between finalizers and the end of the program. So `gpu_core_shutdown` may be called once, from `at_exit`, and a release after it frees the host's record only and does not touch the device. Not checked.
+**Shutdown.** In mruby the gems' final functions run in order, and the runtime's is last. Spinel has no such order between finalizers and the end of the program. So `gpu_core_shutdown` may be called once, from `at_exit`, and a release after it frees the host's record only and does not touch the device. It is the same when the core has started again by then, on a new device: the core knows which device a buffer or a pipeline is of, refuses one of an earlier device wherever it needs the device, and frees only the host's record when it is released. `test/core/restart_test.c` checks both in the core, and `test/spinel/test/restart_test.rb` in Spinel. The order at the end of a Spinel program is not checked.
 
 ### Device memory
 

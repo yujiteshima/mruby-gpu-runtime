@@ -44,6 +44,9 @@ Changes merged to `main` after tag `v0.1.0` (`6cb106b`), candidate for `0.2.0`.
   `GPU.measure_bandwidth` / `GPU.measured_bandwidth`, per-dispatch `:bytes`,
   `:bandwidth_gb_s`, and `:bandwidth_ratio`, and `GPU.counters` for inspecting
   `VK_KHR_performance_query` availability (#42).
+- Tests of the C core on its own (`test/core/`), which CI runs on lavapipe under
+  AddressSanitizer, UndefinedBehaviorSanitizer and the Vulkan validation layer
+  (`CORE_TESTS` in the CI template) (#55).
 
 ### Changed
 
@@ -61,6 +64,16 @@ Changes merged to `main` after tag `v0.1.0` (`6cb106b`), candidate for `0.2.0`.
   lands nearly `2^64` ticks after the start (#38).
 - Range-check `ticks_ns` before converting `double` to `uint64_t` in the
   profiler (#41).
+- A buffer that outlives its device no longer reaches the next one. Releasing it
+  after `gpu_core_shutdown()` and a new start put it in the new device's pool or
+  destroyed it there, which crashed on lavapipe, and made the counts of
+  `GPU.memory` wrap around. The core now records which device a buffer or a
+  pipeline is of: releasing one of an earlier device frees its host memory only,
+  and using one raises `GPU::Error`. `gpu_core_shutdown()` also gives the memory
+  of buffers that were not released back to the device, which it used to leak
+  (#55).
+- With `GPU_CORE_GC_STRESS=1`, using a buffer after it was freed raises
+  `GPU::Error` where it crashed in some Vulkan drivers (#55).
 
 ## [0.1.0] - 2026-12-02
 

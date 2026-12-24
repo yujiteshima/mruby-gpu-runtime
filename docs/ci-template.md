@@ -23,10 +23,10 @@ The job summary shows the test counts of each job.
 Three more jobs run once, not per suite:
 
 - `Check the SPIR-V` makes the SPIR-V the repository ships (`SPIRV_FILES`) again from the shader sources (`SHADER_BUILD`), with a fixed glslang release, and fails if the result differs from what is committed. Then it runs `spirv-val` on that SPIR-V and fails if a module is rejected.
-- `Build the core alone` compiles the gem's core (`CORE_SOURCES`) with gcc and with clang, with `-Wall -Werror` and no mruby include path, and links it by itself (`CORE_LIBRARIES`).
+- `Build the core alone` compiles the gem's core (`CORE_SOURCES`) with gcc and with clang, with `-Wall -Werror` and no mruby include path, and links it by itself (`CORE_LIBRARIES`). Then it runs the core's own tests (`CORE_TESTS`) on lavapipe, under AddressSanitizer, UndefinedBehaviorSanitizer and Khronos's validation layer.
 - `spin test` builds Spinel at a pinned commit (`SPINEL_COMMIT`) and runs the programs of the gem's binding for Spinel (`SPIN_TEST_DIR`) on lavapipe, x64 and arm64.
 
-The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fails unless they print what `spin test` expects of Spinel. With `GC_STRESS`, the gem's own suite and `spin test` run once more with a GC before every creation of a buffer.
+The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fails unless they print what `spin test` expects of Spinel. With `GC_STRESS`, the gem's own suite, the core's own tests and `spin test` run once more with a GC before every creation of a buffer.
 
 ## How to copy it
 
@@ -46,10 +46,11 @@ The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fail
    | `GLSLANG_SHA256` | the sha256 of that release's Linux x86_64 tarball | `2c34071f…191ce` |
    | `CORE_SOURCES` | the C files of your core, which must build with nothing of mruby | `src/core/*.c` |
    | `CORE_LIBRARIES` | the libraries your core links against, without `-l` | `vulkan` |
+   | `CORE_TESTS` | C programs that test your core on its own | `test/core/*_test.c` |
    | `SPIN_TEST_DIR` | the spin application whose `test/*.rb` programs `spin test` runs | `test/spinel` |
    | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `4aba5e87…a916` |
    | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb test/spinel/test/storage_limit_test.rb` |
-   | `GC_STRESS` | whether your own suite and `spin test` run once more with `GPU_CORE_GC_STRESS=1` | `'true'` |
+   | `GC_STRESS` | whether your own suite, `CORE_TESTS` and `spin test` run once more with `GPU_CORE_GC_STRESS=1` | `'true'` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
 3. Nothing else needs to change. The matrix of mruby versions and runners is in the `test` job, if you need a different one.
@@ -148,6 +149,16 @@ echo 'int main(void) { return 0; }' > /tmp/core-main.c
 cc /tmp/core-main.c /tmp/gpu_*.o -lvulkan -o /tmp/core-alone
 ```
 
+### `CORE_TESTS`
+
+C programs that call the core and nothing else, for what is easier to test in C than through a binding: when a handle is released, or what the core does between two devices. The job `Build the core alone` runs them after it has linked the core:
+
+- It compiles each file with the files of `CORE_SOURCES`, with `-Wall -Werror`, AddressSanitizer and UndefinedBehaviorSanitizer, once with gcc and once with clang. The include path is the core's, so a program that needs another header of the repository includes it by a relative path. A pattern that matches nothing fails the job.
+- It runs each program on lavapipe twice: by itself, and with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`. With `GC_STRESS`, it does both once more with `GPU_CORE_GC_STRESS=1`.
+- A run passes when the program prints the line `ALL TESTS PASSED` and exits with status 0, and the validation layer reports nothing. A memory error or a leak that the sanitizers find changes the exit status. The layer reports what the driver does not have to notice: a handle of another device, or an object that still exists when its device is destroyed.
+
+This repository uses `CORE_TESTS: test/core/*_test.c`. README.md, "Build and test", says how to run them on your machine. A gem without such tests sets `CORE_TESTS: ''`, which skips the steps.
+
 ### `SPIN_TEST_DIR`, `SPINEL_COMMIT` and `TWIN_TESTS`
 
 The binding for Spinel is tested with `spin test`, which compiles each `test/*.rb` of the directory it runs in and compares the program's output with its `test/*.rb.expected`. `SPIN_TEST_DIR` is such a directory: a spin application whose `spin.toml` names the repository root as a path dependency, so the programs run this checkout. A gem's mruby tests stay in `test/*.rb`, where `spin test` at the root would take them for its own, so the application has a directory of its own (`test/spinel` here, with its programs in `test/spinel/test/`).
@@ -172,7 +183,7 @@ With `GPU_CORE_GC_STRESS=1` in the environment, the runtime's core runs the coll
 With `GC_STRESS: 'true'`:
 
 - the gem's own suite runs its test script a second time, with the variable, and fails as the first run does. The `DOWNSTREAM` suites do not run twice.
-- `spin test` runs a second time, with the variable.
+- `spin test` runs a second time, with the variable, and so does each program of `CORE_TESTS`.
 
 What these GCs free goes back to the device, not to the pool, and the host record of every buffer freed while the switch is on is kept, filled with a fixed pattern, until the device shuts down. So a handle that a binding uses after its buffer was freed does not read the next buffer, as it could if the record and the device buffer came straight back to the creation that freed them (`test/spinel/test/dangling_test.rb`).
 

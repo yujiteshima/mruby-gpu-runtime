@@ -797,8 +797,9 @@ if Object.const_defined?(:GPURuntimeTest)
   # as they were: the GC that the runtime starts when a buffer does not fit,
   # and the profiler. These come first among the C API tests because closing a
   # state also shuts the device down, as the runtime has always done: this
-  # state must not hold anything on it yet. Closing a state also forgets the
-  # device chosen, so a device that this script chose is chosen again.
+  # state must not hold anything on it yet, but for what the last of them
+  # makes to outlive it. Closing a state also forgets the device chosen, so a
+  # device that this script chose is chosen again.
   GC.start
   held = { buffers: GPU.memory[:buffers], pipelines: T.pipeline_count, pending: T.pending }
   if held.values.all? { |v| v == 0 }
@@ -847,6 +848,56 @@ if Object.const_defined?(:GPURuntimeTest)
     assert_true("and GPU.profile still records what runs",
                 prof.is_a?(GPU::Profile) && prof.dispatches.map { |x| x[:label] } == ["inc"],
                 prof.inspect)
+
+    # What this state holds when another one is closed outlives its device,
+    # and the next GPU operation starts a new one. Using it raises then, and
+    # the GC frees it without a trace on the new device. (The core has more
+    # tests of this, in C: test/core/restart_test.c.)
+    def live_buffers
+      n = 0
+      ObjectSpace.each_object(B) { n += 1 }
+      n
+    end
+    device_holds = [:bytes, :buffers, :pool_bytes, :pool_buffers]
+    before_shutdown = "created before the last gpu_core_shutdown()"
+    old = B.floats(256).write([1.0] * 256)
+    old_inc = GPURuntimeTest::Pipeline.inc
+    old_inc.inc(old)   # recorded, and not run when the device goes
+    T.open_and_close_state
+    GPU.device = expected[:index] if default_fails
+    assert_raise_message("mapping a buffer whose device went with another state -> GPU::Error", GPU::Error,
+                         "mapping a buffer: the device is gone") { old.map_and_raise }
+    a = B.floats(256).write([1.0] * 256)   # starts the device again
+    assert_raise_message("and once the device has started again, too", GPU::Error,
+                         "mapping a buffer: the buffer is gone", before_shutdown) { old.map_and_raise }
+    assert_raise_message("so does syncing it", GPU::Error,
+                         "syncing a buffer: the buffer is gone", before_shutdown) { old.sync }
+    assert_raise_message("and a dispatch that binds it", GPU::Error,
+                         "gpu_rt_dispatch(inc): the buffer at binding 0 is gone", before_shutdown) { T.inc(old) }
+    assert_raise_message("and a dispatch of a pipeline from before", GPU::Error,
+                         "the pipeline is gone", before_shutdown) { old_inc.inc(a) }
+    assert_true("its size and its shape can still be asked for", old.bytesize == 1024 && old.shape == [256],
+                [old.bytesize, old.shape].inspect)
+    GC.start
+    live, before = live_buffers, GPU.memory
+    old = old_inc = nil
+    GC.start
+    after = GPU.memory
+    assert_true("the GC frees that buffer", live == 2 && live_buffers == 1, [live, live_buffers].inspect)
+    assert_true("and the new device holds what it held before",
+                device_holds.all? { |k| after[k] == before[k] } && after[:buffers] == 1, [before, after].inspect)
+    b = B.floats(256).write([1.0] * 256)
+    T.inc(b)
+    assert_true("the next buffer of that size does not get its memory, and works",
+                GPU.memory[:pool_hits] == before[:pool_hits] && b.read == [2.0] * 256,
+                [GPU.memory, b.read.first(4)].inspect)
+    T.open_and_close_state
+    GPU.device = expected[:index] if default_fails
+    a = b = nil
+    GC.start
+    after = GPU.memory   # starts the device again
+    assert_true("a buffer that the GC frees while the device is down leaves nothing on the next one",
+                live_buffers == 0 && device_holds.all? { |k| after[k] == 0 }, [live_buffers, after].inspect)
   else
     ng("after another state is closed, the runtime still runs the GC when a buffer does not fit",
        "this state holds #{held.inspect} on the device, so another state is not closed")

@@ -114,11 +114,10 @@
  *     goes to the pool as it does without the switch.
  *   - Until the core shuts down, every struct it frees is filled with a
  *     fixed pattern and kept (buffer_struct_free below): a handle used after
- *     its buffer was freed reads that pattern, never a newer buffer. A map
- *     with it, or a dispatch that binds it as a storage buffer, gives the
- *     driver Vulkan handles that are none (MoltenVK crashes on them). Bound
- *     as a uniform buffer, it is refused: the pattern's usage bits name
- *     storage alone.
+ *     its buffer was freed reads that pattern, never a newer buffer. The
+ *     pattern is the generation of no device, so a map with it, or a dispatch
+ *     that binds it, fails and says that the buffer has been freed. A second
+ *     release of it ends the program.
  *
  * This collection is not one of the core's: it counts in no statistic,
  * starts no round of the pool and runs no batch, and the two GCs above still
@@ -271,6 +270,32 @@ static int memory_step_passed(VkDeviceSize bytes, VkDeviceSize step) {
   return bytes > step || grown > step - bytes;
 }
 
+/* ---- The buffers in use ----
+ *
+ * Every buffer that holds device memory, from its creation until it is freed,
+ * the graveyard's included: what mem_bytes and mem_buffers count. (What waits
+ * in the pool is the pool's.) The list is for gpu_buffers_shutdown: the
+ * memory of a buffer that its owner still has must go before the device
+ * does, or it is lost with it. */
+static GpuBuffer *in_use = NULL;
+
+static void in_use_add(GpuBuffer *buf) {
+  buf->prev = NULL;
+  buf->next = in_use;
+  if (in_use) in_use->prev = buf;
+  in_use = buf;
+  g_ctx.mem_bytes += buf->allocated;
+  g_ctx.mem_buffers++;
+}
+
+static void in_use_remove(GpuBuffer *buf) {
+  if (buf->prev) buf->prev->next = buf->next; else in_use = buf->next;
+  if (buf->next) buf->next->prev = buf->prev;
+  buf->prev = buf->next = NULL;
+  g_ctx.mem_bytes -= buf->allocated;
+  g_ctx.mem_buffers--;
+}
+
 /* What buffer_allocate names as the call when GPU.memory_limit refused. */
 static const char over_limit[] = "GPU.memory_limit";
 
@@ -347,8 +372,7 @@ static VkResult buffer_allocate(GpuBuffer *buf, VkBufferUsageFlags vk_usage, con
   }
 
   buf->allocated = req.size;
-  g_ctx.mem_bytes += req.size;
-  g_ctx.mem_buffers++;
+  in_use_add(buf);
   if (held + req.size > g_ctx.mem_peak) g_ctx.mem_peak = held + req.size;
   g_ctx.pool.misses++;   /* a buffer that the device created */
   return VK_SUCCESS;
@@ -447,6 +471,7 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
     buf->usage = usage;
     buf->buffer = VK_NULL_HANDLE;
     buf->memory = VK_NULL_HANDLE;
+    buf->generation = g_ctx.generation;
     buf->bytes = bytes;
     buf->allocated = 0;
     buf->vk_usage = vk_usage;
@@ -468,8 +493,7 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
       buf->buffer = item.buffer;
       buf->memory = item.memory;
       buf->allocated = item.allocated;
-      g_ctx.mem_bytes += item.allocated;
-      g_ctx.mem_buffers++;
+      in_use_add(buf);
       gpu_pool_trim(&g_ctx.pool, GPU_POOL_TRIM_PER_CREATE);
       if (gpu_profiling) {
         gpu_profile_core_alloc((uint64_t)size, (uint64_t)item.allocated, 1,
@@ -539,10 +563,11 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
  * With the switch on, a freed struct is not given back to malloc, where the
  * next buffer would get it. It is filled with GPU_STRESS_PATTERN and kept
  * until gpu_shutdown: sizes, extents and a dtype that no buffer has, and
- * Vulkan handles that are none. The cost is the struct (120 bytes on a
- * 64-bit host) and a pointer to it, for every buffer freed while the switch
- * is on. */
+ * GENERATION_FREED, the generation of no device. The cost is the struct (152
+ * bytes on a 64-bit host) and a pointer to it, for every buffer freed while
+ * the switch is on. */
 #define GPU_STRESS_PATTERN 0xA5
+#define GENERATION_FREED (UINT64_MAX / 0xFF * GPU_STRESS_PATTERN)   /* the pattern in each byte */
 static GpuBuffer **stress_records;
 static size_t stress_records_len, stress_records_cap;
 
@@ -573,10 +598,11 @@ void gpu_buffer_stress_records_free(void) {
   stress_records_len = stress_records_cap = 0;
 }
 
-/* ---- Free the struct; the device buffer goes to the pool, or to the device ----
+/* ---- Give up the device buffer: to the pool, or to the device ----
  *
- * `reuse` is 0 for a buffer that must not be handed out again. */
-void gpu_buffer_free_now(GpuBuffer *buf, int reuse) {
+ * The struct stays. `reuse` is 0 for a buffer that must not be handed out
+ * again. */
+static void buffer_device_free(GpuBuffer *buf, int reuse) {
   /* Left mapped by a caller that raised before it could unmap. Freeing the
    * memory used to unmap it; the next owner must be able to map it. */
   if (buf->mapped) vkUnmapMemory(g_ctx.device, buf->memory);
@@ -587,17 +613,45 @@ void gpu_buffer_free_now(GpuBuffer *buf, int reuse) {
   if (buf->stress_freed) reuse = 0;   /* see "Memory and the GC" */
   int put_in_pool = reuse && gpu_pool_put(&g_ctx.pool, &item);
   if (!put_in_pool) gpu_pool_item_destroy(g_ctx.device, &item);
-  const uint64_t freed_alloc = (uint64_t)buf->allocated;
-  g_ctx.mem_bytes -= buf->allocated;
-  g_ctx.mem_buffers--;
+  in_use_remove(buf);
   /* Whatever freed it, the runtime's GC or mruby's own: the early GC counts
    * from the least the buffers have held. */
   if (g_ctx.mem_bytes < g_ctx.mem_gc_base) g_ctx.mem_gc_base = g_ctx.mem_bytes;
   if (gpu_profiling) {
-    gpu_profile_core_free(freed_alloc, put_in_pool,
+    gpu_profile_core_free((uint64_t)buf->allocated, put_in_pool,
                           (uint64_t)g_ctx.mem_bytes, (uint64_t)g_ctx.pool.bytes);
   }
+}
+
+void gpu_buffer_free_now(GpuBuffer *buf, int reuse) {
+  buffer_device_free(buf, reuse);
   buffer_struct_free(buf);
+}
+
+/* ---- Buffers and the shutdown ----
+ *
+ * See "Handles that outlive their device" in gpu_core_internal.h. */
+void gpu_buffers_shutdown(void) {
+  while (in_use) {
+    GpuBuffer *buf = in_use;
+    buffer_device_free(buf, 0);
+    buf->buffer = VK_NULL_HANDLE;
+    buf->memory = VK_NULL_HANDLE;
+    buf->allocated = 0;
+    buf->mapped = 0;
+  }
+}
+
+const char *gpu_buffer_gone(const GpuBuffer *buf) {
+  if (buf->generation == g_ctx.generation) return NULL;
+  return buf->generation == GENERATION_FREED ? "it has already been freed" : GPU_BEFORE_SHUTDOWN;
+}
+
+/* 0 when `buf` is on the device that runs. Else a failure of the operation
+ * `op`, and -1. The caller has checked that a device runs. */
+static long buffer_check(const GpuBuffer *buf, const char *op) {
+  const char *gone = gpu_buffer_gone(buf);
+  return gone ? gpu_core_fail(GPU_CORE_ERROR, "%s: the buffer is gone: %s", op, gone) : 0;
 }
 
 /* Runs as the GC finalizer, so it must not fail and must not block: a buffer
@@ -609,6 +663,19 @@ void gpu_core_buffer_release(GpuBuffer *buf) {
     free(buf);
     return;
   }
+  if (buf->generation == GENERATION_FREED) {
+    /* Freed twice, which only the stress switch shows. The struct is kept
+     * already; kept again, it would be freed twice at the shutdown. */
+    fprintf(stderr, "mruby-gpu-runtime: a buffer was released twice\n");
+    abort();
+  }
+  if (buf->generation != g_ctx.generation) {
+    /* Its device went first, and another one runs now. The checks below would
+     * take the buffer for one of this device: its epoch may even be the
+     * number of the batch being recorded. */
+    buffer_struct_free(buf);
+    return;
+  }
   if (stress_collecting) buf->stress_freed = 1;
   if (g_ctx.batch_recording && buf->epoch == g_ctx.epoch) {
     if (g_ctx.graveyard_len == g_ctx.graveyard_cap) {
@@ -616,7 +683,8 @@ void gpu_core_buffer_release(GpuBuffer *buf) {
       GpuBuffer **g = realloc(g_ctx.graveyard, cap * sizeof(GpuBuffer *));
       if (!g) {
         /* Cannot park it and must not free it under the GPU's feet. Leaking
-         * one buffer is the least bad outcome inside a finalizer. */
+         * one buffer is the least bad outcome inside a finalizer. (The
+         * shutdown still gives its memory back to the device.) */
         fprintf(stderr, "mruby-gpu-runtime: out of memory deferring a buffer free; leaking it\n");
         return;
       }
@@ -648,6 +716,7 @@ void *gpu_core_buffer_map(GpuBuffer *buf) {
     gpu_core_fail(GPU_CORE_ERROR, "mapping a buffer: the device is gone");
     return NULL;
   }
+  if (buffer_check(buf, "mapping a buffer") != 0) return NULL;
   if (gpu_sync_buffer(buf) != 0) return NULL;
   const uint64_t start = gpu_profiling ? gpu_profile_now() : 0;
   void *mapped = NULL;
@@ -667,6 +736,7 @@ void *gpu_core_buffer_map(GpuBuffer *buf) {
 
 void gpu_core_buffer_unmap(GpuBuffer *buf) {
   if (!g_ctx.initialized) return;   /* the device went first, and the mapping with it */
+  if (buffer_check(buf, "unmapping a buffer") != 0) return;
   vkUnmapMemory(g_ctx.device, buf->memory);
   buf->mapped = 0;
   if (buf->profile_mapped) {
@@ -677,5 +747,7 @@ void gpu_core_buffer_unmap(GpuBuffer *buf) {
 }
 
 long gpu_core_buffer_sync(GpuBuffer *buf) {
-  return g_ctx.initialized ? gpu_sync_buffer(buf) : 0;
+  if (!g_ctx.initialized) return 0;   /* what was recorded went with the device */
+  if (buffer_check(buf, "syncing a buffer") != 0) return -1;
+  return gpu_sync_buffer(buf);
 }

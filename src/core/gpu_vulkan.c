@@ -1127,6 +1127,7 @@ long gpu_init(void) {
   gpu_pool_init(&g_ctx.pool, g_ctx.device);
   gpu_memory_configure();
 
+  g_ctx.generation++;   /* no buffer and no pipeline of an earlier device has this number */
   g_ctx.initialized = 1;
   g_ctx.init_failed = 0;
   return 0;
@@ -1143,7 +1144,11 @@ long gpu_core_ready(void) {
 /* ---- Shutdown ----
  *
  * Runs from the gem's final. mruby calls the finals of dependent gems first,
- * so by now they have destroyed the pipelines they created. */
+ * so by now they have destroyed the pipelines they created. Buffers are freed
+ * later, with the objects that own them, and another mrb_state may still hold
+ * both. So the Vulkan objects of every buffer and every pipeline are
+ * destroyed here, and the handles outlive them (gpu_core_internal.h, "Handles
+ * that outlive their device"). */
 void gpu_shutdown(void) {
   /* A choice belongs to the mruby that made it, not to the next one. */
   g_ctx.choice_set = 0;
@@ -1166,6 +1171,7 @@ void gpu_shutdown(void) {
    * is waited on before gpu_flush returns. */
   g_ctx.batch_recording = 0;
   bury_graveyard(1);
+  gpu_buffers_shutdown();
   gpu_buffer_stress_records_free();
   gpu_memory_pool_clear();
   gpu_pipelines_shutdown();
@@ -1194,6 +1200,7 @@ void gpu_shutdown(void) {
   vkDestroyDevice(g_ctx.device, NULL);
   vkDestroyInstance(g_ctx.instance, NULL);
   g_ctx.instance_ready = 0;
+  g_ctx.generation++;   /* no buffer and no pipeline is of a running device now */
   g_ctx.initialized = 0;
 }
 
