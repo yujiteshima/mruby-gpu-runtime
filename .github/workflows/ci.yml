@@ -45,6 +45,24 @@ env:
   # Leave it empty (TEST_GEMS: '') when the gem has none.
   TEST_GEMS: test/capi
 
+  # Whether this gem's own suite runs on the master branch of mruby too, on
+  # ubuntu-24.04: for what the next release of mruby has and the releases in
+  # the matrix of the "test" job do not, and to notice early what it changes.
+  # The branch moves, so this can fail without a change here. The job prints
+  # the commit that it built.
+  #
+  # Set it to 'false' to test on the releases only.
+  MRUBY_MASTER: 'true'
+
+  # A Ruby expression that must be true in that build: what the gem is to find
+  # in mruby's master, and does without in the releases. A build that did not
+  # find it would pass every test that the releases pass. Here, whether the
+  # runtime reports its buffers to mruby's GC: mrbgem.rake looks for
+  # mrb_gc_adjust_memory_usage() in mruby's headers.
+  #
+  # Leave it empty (MRUBY_MASTER_CHECK: '') when there is no such thing.
+  MRUBY_MASTER_CHECK: GPURuntimeTest.gc_adjust_memory_usage?
+
   # The SPIR-V this repository ships: file patterns relative to the repository
   # root, separated by spaces. The "Check the SPIR-V" job runs spirv-val on
   # every file they match, and fails if a pattern matches nothing.
@@ -124,7 +142,7 @@ env:
 
   # The Spinel commit that the "spin test" job builds and caches. Move it in a
   # pull request of its own, which the programs of SPIN_TEST_DIR must pass.
-  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+  SPINEL_COMMIT: 77102de819c48bc24cfb2b5620b24b61f9fd3a3a
 
   # Programs of SPIN_TEST_DIR, relative to the repository root and separated
   # by spaces, that use only what both forms have. This gem's own suite runs
@@ -176,12 +194,14 @@ env:
 jobs:
   # The matrix below cannot read `env`, so this job turns the inputs into the
   # list of suites: this gem's own tests first, then one suite per DOWNSTREAM line.
+  # `master` is what MRUBY_MASTER adds to the matrix.
   suites:
     name: Read the inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       suites: ${{ steps.suites.outputs.suites }}
+      master: ${{ steps.suites.outputs.master }}
     steps:
       - name: List the suites
         id: suites
@@ -197,6 +217,12 @@ jobs:
                 end ]')
           echo "$suites" | jq .
           echo "suites=$suites" >> "$GITHUB_OUTPUT"
+          master='[]'
+          if [ "$MRUBY_MASTER" = true ]; then
+            master=$(echo "$suites" | jq -c '[{os: "ubuntu-24.04", mruby: "master", suite: .[0]}]')
+          fi
+          echo "$master" | jq .
+          echo "master=$master" >> "$GITHUB_OUTPUT"
 
   # Two checks on the SPIR-V the repository ships. SHADER_BUILD writes it
   # again from the shader sources, and the result must be what is committed,
@@ -565,6 +591,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         mruby: ['3.4.0', '4.0.0']
         suite: ${{ fromJSON(needs.suites.outputs.suites) }}
+        include: ${{ fromJSON(needs.suites.outputs.master) }}   # MRUBY_MASTER
     env:
       SUITE_NAME: ${{ matrix.suite.name }}
       SUITE_TEST: ${{ matrix.suite.test }}
@@ -608,6 +635,7 @@ jobs:
         # so the code under test is the code in the pull request.
         run: |
           git clone --quiet --depth 1 --branch "$MRUBY_VERSION" https://github.com/mruby/mruby.git "$RUNNER_TEMP/mruby"
+          echo "mruby $MRUBY_VERSION: $(git -C "$RUNNER_TEMP/mruby" log -1 --format='%H %cs %s')"
           {
             echo "MRuby::Build.new do |conf|"
             echo "  toolchain :gcc"
@@ -638,6 +666,18 @@ jobs:
           done
           if [ -e "build/repos/host/$GEM_NAME" ]; then
             echo "::error::mruby fetched its own copy of $GEM_NAME, so this checkout was not the one tested"
+            exit 1
+          fi
+
+      - name: Check that the gem uses what mruby's master has
+        if: matrix.mruby == 'master' && env.MRUBY_MASTER_CHECK != ''
+        shell: bash
+        run: |
+          if "$RUNNER_TEMP/mruby/build/host/bin/mruby" -e "raise 'it is not true' unless ($MRUBY_MASTER_CHECK)"; then
+            echo "true: $MRUBY_MASTER_CHECK"
+            echo "mruby $(git -C "$RUNNER_TEMP/mruby" log -1 --format='master is %h of %cs'), and true there: \`$MRUBY_MASTER_CHECK\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::MRUBY_MASTER_CHECK is not true with mruby's master: $MRUBY_MASTER_CHECK"
             exit 1
           fi
 

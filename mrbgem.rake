@@ -16,6 +16,14 @@ MRuby::Gem::Specification.new('mruby-gpu-runtime') do |spec|
   }
   spec.export_include_paths << File.join(dir, 'src/core')
 
+  # mruby after 4.0.0 can be told of memory outside its heap, and then starts
+  # its GC by it (mrb_gc_adjust_memory_usage, mruby/mruby#8132). Where mruby
+  # has the function, src/gpu_runtime.c reports the buffers with it.
+  gc_h = File.join(MRUBY_ROOT, 'include/mruby/gc.h')
+  if File.file?(gc_h) && File.read(gc_h).include?('mrb_gc_adjust_memory_usage')
+    spec.cc.defines << 'GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE=1'
+  end
+
   # The tests are test/*.rb. mruby reads test/**/*.rb by default, and
   # test/spinel/ holds the programs that `spin test` runs on the binding for
   # Spinel (test/spinel/README.md).

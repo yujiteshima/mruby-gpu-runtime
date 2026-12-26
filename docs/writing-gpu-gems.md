@@ -75,14 +75,13 @@ MRuby::Gem::Specification.new('mruby-gpu-scale') do |spec|
   spec.version = '0.1.0'
   spec.summary = 'Minimal sample GPU gem: scales a float32 buffer on Vulkan via mruby-gpu-runtime'
 
-  # mruby-gpu-runtime is not on mgem-list yet, so name the repository and branch.
-  # Without `branch: 'main'`, mruby clones `master`, which does not exist.
+  # mruby-gpu-runtime is on mgem-list, so its name is enough.
   # The include path (gpu_runtime.h) and the Vulkan loader come with it.
-  spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
+  spec.add_dependency 'mruby-gpu-runtime'
 
   # Optional: add mruby-gpu-narray if your methods accept/return GPU::SFloat,
   # GPU::UInt8, GPU::UInt16, GPU::Int32, or GPU::SComplex.
-  # spec.add_dependency 'mruby-gpu-narray', github: 'yujiteshima/mruby-gpu-narray', branch: 'main'
+  # spec.add_dependency 'mruby-gpu-narray'
 end
 ```
 
@@ -93,12 +92,13 @@ Notes:
   transitive dependents reach `<gpu_runtime.h>` on mruby 4.0.
 - **No build step for shaders.** mruby compiles `src/*.c` automatically, and
   `#include "shader/scale_spv.h"` resolves relative to `src/gpu_scale.c`.
-- **Always specify `branch: 'main'`** on GitHub dependencies that have no
-  `master` branch.
+- **Always specify `branch: 'main'`** when you name a GitHub repository that
+  has no `master` branch, such as a fork of `mruby-gpu-runtime`
+  (`github: 'you/mruby-gpu-runtime', branch: 'main'`).
 - **Verify the dependency line.** When `build_config.rb` lists
   `mruby-gpu-runtime` by local path, mruby never reads your `add_dependency`
   source options. Build once with a `build_config.rb` that lists *only* your
-  gem so mruby actually fetches `mruby-gpu-runtime` from GitHub.
+  gem so mruby actually finds `mruby-gpu-runtime` in mgem-list and fetches it.
 - **Do not call Vulkan directly.** Keep `libvulkan` isolated inside
   `mruby-gpu-runtime` so all GPU gems share one device, queue, buffer pool, and
   deferred batch.
@@ -354,7 +354,9 @@ Four rules keep buffer handling bug-free:
    pending batch). Every Ruby object whose `gpu_rt_buffer *` you still use must
    stay reachable (`self` and method arguments on the VM stack are safe; protect
    detached objects with `mrb_gc_protect` or avoid dropping them before the last
-   use of the buffer).
+   use of the buffer). On mruby after 4.0, mruby's own GC can run there as well,
+   because the runtime reports each buffer to it. Do not call
+   `mrb_gc_adjust_memory_usage()` for your GPU buffers: they would count twice.
 3. **Never assume zeroed contents.** A new buffer may come from the buffer pool
    carrying bytes from its previous owner. Always write before reading.
 4. **Map cleanly.** Validate Ruby inputs *before* calling `gpu_rt_buffer_map`
@@ -661,6 +663,8 @@ env:
   TEST_FILE: test/scale_test.rb
   FAIL_ON_SKIP: 'true'
   TEST_GEMS: ''
+  MRUBY_MASTER: 'false'      # 'true' also runs your suite on mruby's master branch
+  MRUBY_MASTER_CHECK: ''
   SPIRV_FILES: src/shader/*_spv.h
   SPIRV_TARGET_ENV: vulkan1.1
   SHADER_BUILD: make -C shader
@@ -669,7 +673,7 @@ env:
   CORE_SOURCES: ''           # set to 'src/core/*.c' once you split out a Spinel core
   CORE_LIBRARIES: ''
   SPIN_TEST_DIR: ''          # set to 'test/spinel' once you add a Spinel binding
-  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+  SPINEL_COMMIT: 77102de819c48bc24cfb2b5620b24b61f9fd3a3a
   TWIN_TESTS: ''
   GC_STRESS: 'true'
   DOWNSTREAM: ''
@@ -688,7 +692,8 @@ What the workflow verifies automatically:
    (x86-64) and `ubuntu-24.04-arm`, sets `VK_ICD_FILENAMES` to the lavapipe ICD
    (`lvp_icd.x86_64.json` or `lvp_icd.json`), verifies mruby did *not* clone a
    duplicate copy of `GEM_NAME`, runs `TEST_FILE`, and runs it again with
-   `GPU_CORE_GC_STRESS=1`.
+   `GPU_CORE_GC_STRESS=1`. With `MRUBY_MASTER: 'true'`, one more job does the
+   same on mruby's `master`.
 
 For a minimal standalone example workflow without the downstream/Spinel jobs,
 see [`.github/workflows/minimal-gem.yml`](../.github/workflows/minimal-gem.yml).
@@ -813,9 +818,8 @@ license: MIT
 
 Set `branch: main` because `mgem-list` defaults to `master`. Only add a gem name
 under `dependencies:` once that dependency already has its own `.gem` entry in
-`mruby/mgem-list` (for example, `mruby-gpu-runtime` is not registered there
-yet, so `mruby-gpu-scale` keeps `github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'`
-in `mrbgem.rake` until it is).
+`mruby/mgem-list`. `mruby-gpu-runtime` has had one since 2026-12-25
+([mruby/mgem-list#583](https://github.com/mruby/mgem-list/pull/583)).
 
 ---
 

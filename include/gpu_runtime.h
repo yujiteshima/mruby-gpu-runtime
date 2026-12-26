@@ -605,7 +605,13 @@ mrb_noreturn void gpu_mrb_raise_last(mrb_state *mrb);
  * In a program with one mrb_state nothing changes without it: the runtime's
  * init function names that state. With two, closing one makes the runtime
  * forget it, and until a state is named again a buffer that does not fit
- * raises GPU::OutOfMemoryError where a GC would have made room. */
+ * raises GPU::OutOfMemoryError where a GC would have made room.
+ *
+ * An mruby with mrb_gc_adjust_memory_usage() (after 4.0) counts what the
+ * buffers hold: for the state that is named when a buffer is created, until
+ * the state that owns it frees it. So with two states, a binding that does
+ * not call this can leave the bytes of its buffers in the count of the other
+ * state, whose GC then runs more often than it has to. */
 void gpu_mrb_collect_for(mrb_state *mrb);
 
 #ifdef __cplusplus

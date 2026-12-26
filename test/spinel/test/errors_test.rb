@@ -17,20 +17,28 @@ def ancestry(klass)
   names.join(" < ")
 end
 
-# The NoMemoryError that mruby raises is the one it made when the state
-# opened, and its message is "NoMemoryError" once mruby has run a GC
-# (README.md, "The Spinel form"). A program that mruby runs has seen one
-# already; this makes sure.
+# The core's message is not in a NoMemoryError. Spinel raises one without a
+# message, which reads "NoMemoryError". mruby raises the one it made when the
+# state opened: mruby 3.4.0 and 4.0.0 drop its message in their first GC, so
+# that it reads the same, and later versions keep it (README.md, "The Spinel
+# form"). A program that mruby runs has seen a GC already; this makes sure.
+# Which of the two it is in mruby, test/runtime_test.rb checks.
 GC.start
+
+MRUBYS_OWN_MESSAGE = "Out of memory"
 
 kind = -1
 while kind <= GPURuntimeTest::GPU_CORE_KIND_COUNT
   begin
     GPURuntimeTest.fail_then_raise(kind, "%s", "failure of kind #{kind}, 100%")
   rescue StandardError, NoMemoryError => e
+    message = e.message
+    if kind == GPURuntimeTest::GPU_CORE_NO_MEMORY && message == MRUBYS_OWN_MESSAGE
+      message = "NoMemoryError"
+    end
     puts "#{kind}: recorded as #{GPURuntimeTest.last_error_kind}"
     puts "  #{ancestry(e.class)}"
-    puts "  #{e.message}"
+    puts "  #{message}"
   end
   kind += 1
 end

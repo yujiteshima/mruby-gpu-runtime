@@ -13,6 +13,8 @@ Both forms stay, and they must give the same results. The target is Example 1 in
 
 Things this document states as checked were run on 2026-12-13 on an Apple M6 with MoltenVK, with Spinel `4aba5e87` (2026.11.29+5712), mruby 4.0.0 and 3.4.0, and the gems at runtime `22a0055`, narray `f23a588`, kernel `fc93893`, image `6539cbe` and camera `96c0e49`. [Experiments](#15-experiments) has the details. Everything else is design and has not been built.
 
+Notes marked "Since then" were added later. On 2026-12-26 CI moved to Spinel `77102de8`, which has three changes to spin that came out of this work ([Packages](#packages), [open question 6](#16-open-questions)).
+
 ## Contents
 
 1. [The design in short](#1-the-design-in-short)
@@ -40,7 +42,7 @@ Things this document states as checked were run on 2026-12-13 on an Apple M6 wit
 | The core | Includes no mruby header and no Spinel header. Takes and returns plain types and handles. Returns errors as values, with the reason in one last-error record. |
 | The binding for mruby | C, as today, but thin: classes, argument parsing, raising, `RData` and `dfree`, the GC hook. |
 | The binding for Spinel | Ruby: `ffi_func` declarations over the core, and the classes around them. One file at the root of each gem's repository. |
-| Packages | One spin package for each gem, in the gem's own repository, next to `mrbgem.rake`. A package carries copies of the core headers of the packages it depends on, because spin gives package C no path to them. See [open question 1](#16-open-questions). |
+| Packages | One spin package for each gem, in the gem's own repository, next to `mrbgem.rake`. A package carries copies of the core headers of the packages it depends on, because spin gave package C no path to them. Since then it does ([matz/spinel#18890](https://github.com/matz/spinel/pull/18890), merged 2026-12-25), and the copies stay so that a core builds with no other gem checked out. See [Packages](#packages) and [open question 1](#16-open-questions). |
 | The `mruby.h` clash | It goes away: a core never includes `mruby.h`, and the binding for mruby is not part of the package. |
 | Errors | The core records a kind and a message. Each form has one function that turns the record into an exception. The same kind is the same class in both forms. |
 | Buffers | A handle is owned by one Ruby object. mruby frees it in `dfree`, Spinel in a finalizer. Both call the same release function. |
@@ -120,7 +122,7 @@ The package names are `gpu_runtime`, `gpu_narray`, `gpu_kernel`, `gpu_image` and
 7. **The core owns every message** that reports a device, a shape or a value. The text is then the same in both forms. A message about the Ruby class of an argument is the binding's ([open question 3](#16-open-questions)).
 8. **Host floating-point code is compiled the same way in both forms.** A core source that computes floats on the host (FFT frequencies, twiddle tables, the colormap's limits) starts with a line that switches contraction off (`#pragma STDC FP_CONTRACT OFF` for clang, the `optimize` pragma for GCC). mruby compiles the core with its own flags (`-O3`), and spin compiles it with `cc -O2`, with no way to add a flag. Not checked with GCC; see [risks](#risks).
 9. **One thread**, as today.
-10. **Memory.** A core uses `malloc` and `free`. Running out of host memory is an error value: `GPU_CORE_NO_MEMORY` for a buffer or a pipeline handle, which the binding for mruby raises as `NoMemoryError`, as `mrb_malloc` did there before the core (mruby's own, which carries no message of the core's; the binding for Spinel raises one without a message, which reads the same: README.md, "The Spinel form"), and `GPU_CORE_OUT_OF_MEMORY` (`GPU::OutOfMemoryError`) elsewhere, as before.
+10. **Memory.** A core uses `malloc` and `free`. Running out of host memory is an error value: `GPU_CORE_NO_MEMORY` for a buffer or a pipeline handle, which the binding for mruby raises as `NoMemoryError`, as `mrb_malloc` did there before the core (mruby's own, which carries no message of the core's; the binding for Spinel raises one without a message: README.md, "The Spinel form"), and `GPU_CORE_OUT_OF_MEMORY` (`GPU::OutOfMemoryError`) elsewhere, as before.
 
 Names: `gpu_core_` for the runtime, `gpu_na_` for narray, `gpu_kn_` for kernel, `gpu_img_` for image, `gpu_cam_` for camera.
 
@@ -241,6 +243,8 @@ This was built and measured ([experiment 2](#15-experiments)). A loop makes two 
 
 With the hook both forms behave the same, to the buffer, because one piece of code decides. mruby 3.4.0 gives the same three numbers. `GC.start` inside the callback runs the finalizers before it returns, so the memory is back when the core tries again. A limit on memory (`GPU.memory_limit=`) raised `GPU::OutOfMemoryError` after the same number of arrays in both forms.
 
+**Since then: a second hook, for mruby only.** mruby after 4.0 has `mrb_gc_adjust_memory_usage()` ([mruby/mruby#8132](https://github.com/mruby/mruby/pull/8132)), so that its own GC can count what the buffers hold. The core reports each buffer through `gpu_core_set_memory_adjust`: its size before it is created, and the same size, negative, when it is released or could not be created. The policy above stays as it is, behind it. Spinel offers a package no function for that (none was found in `77102de8`), so its binding sets no hook. That is why the hook is declared in `src/core/gpu_core_internal.h`, and `gpu_core.h`, which the other gems copy, did not change. See README.md, "mruby after 4.0: its own GC counts the buffers".
+
 **One rule for the bindings.** The hook runs inside `gpu_core_buffer_create`, so inside a core function. An array that the function is using must be reachable at that moment, or its finalizer frees a buffer in use. In mruby the arguments and `self` are on the VM stack. In Spinel the rule is: *an array whose handle is passed to a core function is held in a local variable, in `self` or in an argument until the call returns.*
 
 ```ruby
@@ -265,7 +269,7 @@ Today's `gpu_rt_*` API in `include/gpu_runtime.h` is the model. The core API is 
 | Pipelines | create from SPIR-V, release, count | The reason for a failure is in the last-error record |
 | Dispatch | record a dispatch, sync, pending, sync mode | The descriptor struct stays: other cores call this, Ruby does not |
 | Memory | bytes held, heap, step, limit, counters of collections | `GPU.memory`, `GPU.gc_threshold=`, `GPU.memory_limit=` |
-| Hooks | collect | [Device memory](#device-memory) |
+| Hooks | collect; since then also the report of what a buffer holds, for mruby only | [Device memory](#device-memory) |
 | Errors | the record, `gpu_core_fail` | [Errors](#4-errors) |
 | Profiler | begin, end, and the records as plain structs: dispatches, waits, transfers; the table as text; the trace as JSON written by C | Today `gpu_profile.c` builds Ruby Hashes and Arrays (116 of its 722 lines use mruby's API). The collection of records is core. Building the Ruby objects is binding |
 | Buffer pool | inside the core | Being written now. It sits below both bindings, so both forms get it. Its memory counts in the bytes held |
@@ -450,7 +454,13 @@ The design takes the second way. The copies are few: `gpu_core.h` in narray, ker
 - CI compares each copy with the header at the runtime commit that the gem's tests use, and fails on a difference.
 - The copy has the API version in it, and the gem's init asks the runtime for that version, as `gpu_rt_require` does today. A stale copy is then an error when the program starts, not a crash later.
 
-The lasting fix is for spin to put the roots of a package's dependencies on the include path of its C, as it already does for Ruby. That is a request to Spinel ([open question 6](#16-open-questions)). When it lands, the copies are deleted and nothing else changes.
+The lasting fix is for spin to put the roots of a package's dependencies on the include path of its C, as it already does for Ruby. That is a request to Spinel ([open question 6](#16-open-questions)).
+
+**Since then: spin does it.** [matz/spinel#18890](https://github.com/matz/spinel/pull/18890) was merged on 2026-12-25. `spin build`, and the `Makefile` that `spin pack` writes, now compile a package's C with its own root on `-I`, then the roots of its dependencies and of theirs, then Spinel's headers. A pack contains the headers of all of them, and an edit of a dependency's header compiles the C that depends on it again. `SPINEL_COMMIT` has this since 2026-12-26.
+
+**The copies stay all the same.** The other four gems keep `src/core/gpu_core.h` and the workflow `header-copies.yml`, which compares it with the one on this repository's `main`. Their job `Build the core alone` compiles `src/core/*.c` with nothing else on the include path, and with the copy it does not have to clone mruby-gpu-runtime. mruby's build and spin's then compile the core from the same `#include "gpu_core.h"`.
+
+A gem that dropped its copy would have to change that line too, because it is the root of a package that is searched and not its `src/core/`. Checked on 2026-12-26 with mruby-gpu-narray `3713ee7` and Spinel `77102de8`: without the copy, `#include "gpu_core.h"` is still not found. With `#include <src/core/gpu_core.h>`, narray's nine programs pass in `spin test`, and a pack of a small application builds with `make`. mruby would then need the runtime's root on its include path as well.
 
 **A dependency is pinned by `spin.lock`.** With a git dependency, `spin lock` wrote the full commit, and a later commit in the dependency was not picked up until the lock was written again. Checked. An application commits its `spin.lock`. A library does not.
 
@@ -458,7 +468,7 @@ The lasting fix is for spin to put the roots of a package's dependencies on the 
 
 ### The `mruby.h` clash
 
-The prototype of 2026-12-12 compiled the runtime's C against a stand-in `mruby.h`. Spinel's runtime has a header of that name (`lib/regexp/shim/mruby.h`), and the `Makefile` of `spin pack` searches Spinel's directories first (`-Ilib -Ilib/regexp -Ilib/regexp/shim`, then `-Inative/<package>`). That order is still so at `4aba5e87`.
+The prototype of 2026-12-12 compiled the runtime's C against a stand-in `mruby.h`. Spinel's runtime has a header of that name (`lib/regexp/shim/mruby.h`), and the `Makefile` of `spin pack` searches Spinel's directories first (`-Ilib -Ilib/regexp -Ilib/regexp/shim`, then `-Inative/<package>`). That order is still so at `4aba5e87`. Since then the package's own directory comes first, as in `spin build` ([matz/spinel#18889](https://github.com/matz/spinel/pull/18889), merged 2026-12-25).
 
 With a core that includes no `mruby.h`, there is nothing to clash. The binding for mruby does include it, but it is not in `sources`, so spin never compiles it. A pack of three packages built with plain `make`, and its binary linked only `libSystem`. Checked.
 
@@ -642,10 +652,10 @@ It is written after the cores of Example 1's path exist, and before the Spinel b
 One line in the CI template's inputs:
 
 ```yaml
-SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+SPINEL_COMMIT: 77102de819c48bc24cfb2b5620b24b61f9fd3a3a
 ```
 
-`4aba5e87` (2026-12-12) is the commit of every check in this document, and nothing here needs a newer one. A job builds it:
+`4aba5e87` (2026-12-12) is the commit of every check in this document that names no other, and nothing here needs a newer one. The pin moved to `77102de8` on 2026-12-26, for the three changes of [open question 6](#16-open-questions) that are merged. A job builds it:
 
 1. `ruby/setup-ruby` with Ruby 3.4 or later. Building Spinel runs `ruby tools/gen_respond_to_tables.rb`, which needs Prism. Ubuntu 24.04's Ruby 3.2 has none, and neither has the Raspberry Pi's 3.2.3.
 2. `git clone`, `git checkout $SPINEL_COMMIT`, `make deps && make`. On this Mac that took 64 s with `-j8`. On the Raspberry Pi 5 it took 9 min 11 s on 2026-12-12, with the generated header copied from the Mac.
@@ -795,6 +805,7 @@ Each with a recommendation.
 1. **Where do the Spinel packages live?**
    A package for each gem, in the gem's repository, needs copies of core headers until spin gives package C a path to its dependencies. One package for everything avoids the copies, but needs a repository that holds all five gems, and no gem can be used alone.
    **Recommendation: a package for each gem, with the copies and the CI check, and a request to Spinel.** It keeps a gem whole in one repository, both forms and both bindings in one pull request, and it works with spin as it is today.
+   **Since then:** done so, in all five gems. The request was merged on 2026-12-25 ([matz/spinel#18890](https://github.com/matz/spinel/pull/18890)). The copies and the CI check stay, for the job that builds a core alone ([Packages](#packages)).
 
 2. **How is a Float printed into GLSL?**
    By a core function, as the shortest decimal of the float32; or as the float32's bits.
@@ -809,12 +820,14 @@ Each with a recommendation.
 
 5. **When does the pinned Spinel move?**
    **Recommendation: only by a pull request that the twin tests pass, and at least once before the final report,** so that the report can name a recent commit. The weekly job on `master` gives the warning.
+   **Since then:** it moved on 2026-12-26, from `4aba5e87` to `77102de8`.
 
 6. **What is reported to Spinel, and in which order?** The maintainer sends; drafts can be written.
-   - Package C cannot include a dependency's headers (a request: put the dependencies' roots on its include path).
+   - Package C cannot include a dependency's headers (a request: put the dependencies' roots on its include path). **Merged on 2026-12-25:** [matz/spinel#18890](https://github.com/matz/spinel/pull/18890).
    - A class's own `new` dispatches class methods to the base class (a bug, with the reproduction above).
    - A block inside an `instance_exec` block that reads the outer block's parameter is refused.
-   - The `Makefile` of `spin pack` searches Spinel's `mruby.h` before a package's.
+   - The `Makefile` of `spin pack` searches Spinel's `mruby.h` before a package's. **Merged on 2026-12-25:** [matz/spinel#18889](https://github.com/matz/spinel/pull/18889).
+   - Found later: `spin pack` copies the headers under `build/` too, so when a package has two programs, the pack of one contains the pack of the other. **Merged on 2026-12-25:** [matz/spinel#18888](https://github.com/matz/spinel/pull/18888).
    - Building Spinel needs a Ruby with Prism, which the README does not say.
    **Recommendation: the first two first.** The first removes the copies. The second is the only one where Spinel gave a wrong result without a message.
 
@@ -832,6 +845,7 @@ Each with a recommendation.
 
 - The issue: [#28](https://github.com/yujiteshima/mruby-gpu-runtime/issues/28). Device memory and the GC: #24, #25, and README.md, "Memory and the GC".
 - Spinel `4aba5e87`: `docs/spin.md`, `docs/FFI.md`, `docs/internals/spin.md`, `tools/spin.rb`.
+- Spinel `77102de8`, the pinned commit since 2026-12-26, which has [matz/spinel#18888](https://github.com/matz/spinel/pull/18888) (what `spin pack` copies), [#18889](https://github.com/matz/spinel/pull/18889) (the package's own root first in a pack) and [#18890](https://github.com/matz/spinel/pull/18890) (the roots of the dependencies on `-I`), all merged on 2026-12-25.
 - The prototype of 2026-12-12 (not in a repository): the runtime's Vulkan core and the Ruby of narray and kernel as a Spinel binary, on the Mac and the Raspberry Pi 5.
 - mruby-gpu-kernel, branch `yujiteshima/aot-spike`, `spike/aot/README.md`: the ahead-of-time spike, both routes.
 - mruby-gpu-examples, branch `yujiteshima/frame-cpu-mrbgpu-77`, `example1/README.md`, "Where a frame's time goes on the Raspberry Pi 5".

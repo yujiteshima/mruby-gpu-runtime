@@ -74,14 +74,13 @@ MRuby::Gem::Specification.new('mruby-gpu-scale') do |spec|
   spec.version = '0.1.0'
   spec.summary = 'Minimal sample GPU gem: scales a float32 buffer on Vulkan via mruby-gpu-runtime'
 
-  # mruby-gpu-runtime はまだ mgem-list にないため、リポジトリとブランチを明示する。
-  # `branch: 'main'` がないと存在しない `master` を clone して失敗する。
+  # mruby-gpu-runtime は mgem-list にあるため、名前だけでよい。
   # include パス（gpu_runtime.h）と Vulkan ローダーは依存側から引き継がれる。
-  spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
+  spec.add_dependency 'mruby-gpu-runtime'
 
   # 任意: GPU::SFloat / GPU::UInt8 / GPU::UInt16 / GPU::Int32 / GPU::SComplex を
   # 入出力にするなら mruby-gpu-narray にも依存する。
-  # spec.add_dependency 'mruby-gpu-narray', github: 'yujiteshima/mruby-gpu-narray', branch: 'main'
+  # spec.add_dependency 'mruby-gpu-narray'
 end
 ```
 
@@ -92,10 +91,11 @@ end
   依存先から `<gpu_runtime.h>` が見えます。
 - **シェーダー用のビルド手順は不要です。** mruby は `src/*.c` を自動でコンパイルし、
   `#include "shader/scale_spv.h"` は `src/gpu_scale.c` からの相対パスで解決されます。
-- **`master` ブランチを持たない GitHub 依存には必ず `branch: 'main'` を書きます。**
+- **`master` ブランチを持たない GitHub リポジトリを指定するときは、必ず `branch: 'main'` を書きます。**
+  たとえば fork を使う場合です（`github: 'you/mruby-gpu-runtime', branch: 'main'`）。
 - **依存行を一度単体で確認してください。** `build_config.rb` にローカルパスで
   `mruby-gpu-runtime` を書くと、`add_dependency` の取得元設定は読まれません。自分の gem
-  だけを書いた `build_config.rb` で一度ビルドし、GitHub から正しく取得できることを確認します。
+  だけを書いた `build_config.rb` で一度ビルドし、mgem-list 経由で正しく取得できることを確認します。
 - **Vulkan を直接呼ばないでください。** `libvulkan` 呼び出しを `mruby-gpu-runtime` に
   集約することで、全 GPU gem が同じデバイス・キュー・バッファプール・遅延バッチを共有できます。
 
@@ -338,6 +338,9 @@ mrb_value result = gpu_rt_buffer_wrap(mrb, buffer_class(mrb), out);
    指定時の毎回に、ランタイムがフル GC を起動します（必要ならバッチもフラッシュします）。
    使用中の `gpu_rt_buffer *` を持つ Ruby オブジェクトは到達可能に保ってください（VM スタック上の
    `self` や引数は安全です。アリーナから外れるオブジェクトは `mrb_gc_protect` 等で保護します）。
+   4.0 より後の mruby では、ランタイムがバッファごとに使用量を報告するため、mruby 自身の GC も
+   ここで走ることがあります。GPU バッファについて gem から `mrb_gc_adjust_memory_usage()` を
+   呼ばないでください（二重に数えられます）。
 3. **バッファの内容は未定義とみなす。** バッファプールから以前の所有者のデータが残ったメモリが
    返る場合があります。必ず書いてから読んでください。
 4. **安全に map / unmap する。** Ruby の入力検証は `gpu_rt_buffer_map` の前に済ませるか、
@@ -615,6 +618,8 @@ env:
   TEST_FILE: test/scale_test.rb
   FAIL_ON_SKIP: 'true'
   TEST_GEMS: ''
+  MRUBY_MASTER: 'false'      # 'true' で mruby の master ブランチでも自分のスイートを実行
+  MRUBY_MASTER_CHECK: ''
   SPIRV_FILES: src/shader/*_spv.h
   SPIRV_TARGET_ENV: vulkan1.1
   SHADER_BUILD: make -C shader
@@ -623,7 +628,7 @@ env:
   CORE_SOURCES: ''           # Spinel 用コアを分離したら 'src/core/*.c'
   CORE_LIBRARIES: ''
   SPIN_TEST_DIR: ''          # Spinel バインディングを追加したら 'test/spinel'
-  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+  SPINEL_COMMIT: 77102de819c48bc24cfb2b5620b24b61f9fd3a3a
   TWIN_TESTS: ''
   GC_STRESS: 'true'
   DOWNSTREAM: ''
@@ -642,6 +647,7 @@ env:
    `3.4.0` と `4.0.0` をビルドし、`VK_ICD_FILENAMES` に lavapipe ICD（`lvp_icd.x86_64.json`
    または `lvp_icd.json`）を設定し、mruby が `GEM_NAME` を別ディレクトリに再 clone して
    いないことを確認して、`TEST_FILE` を通常と `GPU_CORE_GC_STRESS=1` の 2 回実行します。
+   `MRUBY_MASTER: 'true'` にすると、mruby の `master` でも同じことをするジョブが 1 つ増えます。
 
 Spinel や下流スイートを含まない最小の CI 例は
 [`.github/workflows/minimal-gem.yml`](../.github/workflows/minimal-gem.yml) を参照してください。
@@ -756,9 +762,9 @@ license: MIT
 ```
 
 `mgem-list` の既定ブランチは `master` なので `branch: main` を必ず書きます。
-`dependencies:` にはすでに `mruby/mgem-list` に登録済みの gem だけを書きます
-（`mruby-gpu-runtime` は未登録のため、登録されるまでは `mrbgem.rake` 側の
-`github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'` を残してください）。
+`dependencies:` にはすでに `mruby/mgem-list` に登録済みの gem だけを書きます。
+`mruby-gpu-runtime` は 2026-12-25 に登録済みです
+（[mruby/mgem-list#583](https://github.com/mruby/mgem-list/pull/583)）。
 
 ---
 

@@ -6,11 +6,11 @@
 
 | | |
 |---|---|
-| mruby | 3.4.0 and 4.0.0 |
-| Runners | `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` |
+| mruby | 3.4.0 and 4.0.0, and the `master` branch for the gem's own suite |
+| Runners | `ubuntu-24.04` (x64) and `ubuntu-24.04-arm`; `master` on x64 only |
 | Suites | the gem's own tests, and one suite for each line of `DOWNSTREAM` |
 
-Every suite runs on every mruby version and runner. Each job:
+Every suite runs on both releases of mruby and on both runners. The gem's own suite runs once more with mruby's `master` ([`MRUBY_MASTER`](#mruby_master-and-mruby_master_check)). Each job:
 
 1. installs the toolchain, the Vulkan loader, lavapipe, `glslangValidator` and `vulkaninfo`
 2. prints the Vulkan device (`vulkaninfo --summary`), so the log shows that lavapipe was used
@@ -39,6 +39,8 @@ The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fail
    | `TEST_FILE` | your test script, relative to the repository root | `test/runtime_test.rb` |
    | `FAIL_ON_SKIP` | whether your own suite fails when the test script prints a `SKIP` line | `'true'` |
    | `TEST_GEMS` | test-only gems inside your repository, listed in every suite | `test/capi` |
+   | `MRUBY_MASTER` | whether your own suite runs with mruby's `master` too | `'true'` |
+   | `MRUBY_MASTER_CHECK` | a Ruby expression that must be true in that build | `GPURuntimeTest.gc_adjust_memory_usage?` |
    | `SPIRV_FILES` | the SPIR-V your repository ships, for `spirv-val` | `test/capi/src/*_spv.h` |
    | `SPIRV_TARGET_ENV` | what `spirv-val` validates against | `vulkan1.1` |
    | `SHADER_BUILD` | a command that writes the files of `SPIRV_FILES` from the shader sources | `make -C test/capi/shader` |
@@ -48,8 +50,8 @@ The gem's own suite also runs the programs of `TWIN_TESTS` under mruby, and fail
    | `CORE_LIBRARIES` | the libraries your core links against, without `-l` | `vulkan` |
    | `CORE_TESTS` | C programs that test your core on its own | `test/core/*_test.c` |
    | `SPIN_TEST_DIR` | the spin application whose `test/*.rb` programs `spin test` runs | `test/spinel` |
-   | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `4aba5e87…a916` |
-   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb test/spinel/test/storage_limit_test.rb` |
+   | `SPINEL_COMMIT` | the Spinel commit that `spin test` builds | `77102de8…3a3a` |
+   | `TWIN_TESTS` | programs of `SPIN_TEST_DIR` that mruby runs too, against the same `.expected` | `test/spinel/test/gpu_test.rb test/spinel/test/errors_test.rb test/spinel/test/storage_limit_test.rb test/spinel/test/profile_test.rb` |
    | `GC_STRESS` | whether your own suite, `CORE_TESTS` and `spin test` run once more with `GPU_CORE_GC_STRESS=1` | `'true'` |
    | `DOWNSTREAM` | the gems that build on yours, one suite per line | mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera |
 
@@ -74,6 +76,25 @@ With `'true'`, the first `spin test` also fails when a program skips itself (exi
 Gems that exist only for the tests and live inside your repository: directories relative to the repository root, separated by spaces. Each must have an `mrbgem.rake`. Every suite, the downstream ones too, lists them in the build configuration by path, right after your checkout.
 
 This repository uses `TEST_GEMS: test/capi`. That gem gives `test/runtime_test.rb` a way to call the C API, and building it in every suite shows that it builds next to the downstream gems. A gem with no test-only gems sets `TEST_GEMS: ''`.
+
+### `MRUBY_MASTER` and `MRUBY_MASTER_CHECK`
+
+With `MRUBY_MASTER: 'true'`, the gem's own suite runs in one more job, `<gem> (mruby master, ubuntu-24.04)`, on an mruby built from its `master` branch. A gem may use something that only the next release of mruby will have, which the releases cannot test. And what a change in mruby breaks shows up before the release that brings it. The job does all that the other jobs of the gem's own suite do: `TEST_FILE`, `TWIN_TESTS`, and the second run of `GC_STRESS`. The `DOWNSTREAM` suites do not run on `master`.
+
+`master` moves, so this job can fail in a pull request that has nothing to do with it. The build step prints the commit of mruby that it built.
+
+`MRUBY_MASTER_CHECK` is a Ruby expression that must be true in that job; the job runs it before the tests. A gem that uses something of `master` where it finds it, and does without it elsewhere, passes its tests as well when it did not find it. The check fails then.
+
+This repository uses:
+
+```yaml
+MRUBY_MASTER: 'true'
+MRUBY_MASTER_CHECK: GPURuntimeTest.gc_adjust_memory_usage?
+```
+
+Its `mrbgem.rake` looks for `mrb_gc_adjust_memory_usage()` in mruby's headers ([README.md](../README.md#mruby-after-40-its-own-gc-counts-the-buffers)), and `GPURuntimeTest`, which `test/capi` defines, says whether the runtime was built to use it. `test/runtime_test.rb` checks the other side: that a runtime on 3.4.0 or 4.0.0 was not.
+
+A gem that has nothing to check sets `MRUBY_MASTER_CHECK: ''`. A gem that tests on the releases only sets `MRUBY_MASTER: 'false'`. When mruby has made its next release, add it to the matrix of the `test` job.
 
 ### `SPIRV_FILES`, `SPIRV_TARGET_ENV`, `SHADER_BUILD` and the glslang version
 
@@ -151,7 +172,7 @@ cc /tmp/core-main.c /tmp/gpu_*.o -lvulkan -o /tmp/core-alone
 
 ### `CORE_TESTS`
 
-C programs that call the core and nothing else, for what is easier to test in C than through a binding: when a handle is released, or what the core does between two devices. The job `Build the core alone` runs them after it has linked the core:
+C programs that call the core and nothing else, for what is easier to test in C than through a binding: when a handle is released, what the core does between two devices, or what it tells its hooks and in which order. The job `Build the core alone` runs them after it has linked the core:
 
 - It compiles each file with the files of `CORE_SOURCES`, with `-Wall -Werror`, AddressSanitizer and UndefinedBehaviorSanitizer, once with gcc and once with clang. The include path is the core's, so a program that needs another header of the repository includes it by a relative path. A pattern that matches nothing fails the job.
 - It runs each program on lavapipe twice: by itself, and with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`. With `GC_STRESS`, it does both once more with `GPU_CORE_GC_STRESS=1`.
@@ -229,4 +250,4 @@ A gem that nothing builds on yet sets `DOWNSTREAM: ''`. Then only its own tests 
 
 - lavapipe's ICD file is `lvp_icd.x86_64.json` on x64 and `lvp_icd.json` on arm64. The workflow finds it with a glob and sets `VK_ICD_FILENAMES`.
 - lavapipe checks that the code is correct. It says nothing about speed, or about the limits and behavior of a real GPU driver. Runs on devices (Raspberry Pi 5, Jetson, Apple silicon) are still needed for those.
-- The `Read the inputs` job exists because a job matrix cannot read `env`. It turns the inputs into the list of suites.
+- The `Read the inputs` job exists because a job matrix cannot read `env`. It turns the inputs into the list of suites, and `MRUBY_MASTER` into the job for `master`.
