@@ -618,6 +618,8 @@ env:
   TEST_FILE: test/scale_test.rb
   FAIL_ON_SKIP: 'true'
   TEST_GEMS: ''
+  MRUBY_MASTER: 'false'      # 'true' で mruby の master ブランチでも自分のスイートを実行
+  MRUBY_MASTER_CHECK: ''
   SPIRV_FILES: src/shader/*_spv.h
   SPIRV_TARGET_ENV: vulkan1.1
   SHADER_BUILD: make -C shader
@@ -645,6 +647,7 @@ env:
    `3.4.0` と `4.0.0` をビルドし、`VK_ICD_FILENAMES` に lavapipe ICD（`lvp_icd.x86_64.json`
    または `lvp_icd.json`）を設定し、mruby が `GEM_NAME` を別ディレクトリに再 clone して
    いないことを確認して、`TEST_FILE` を通常と `GPU_CORE_GC_STRESS=1` の 2 回実行します。
+   `MRUBY_MASTER: 'true'` にすると、mruby の `master` でも同じことをするジョブが 1 つ増えます。
 
 Spinel や下流スイートを含まない最小の CI 例は
 [`.github/workflows/minimal-gem.yml`](../.github/workflows/minimal-gem.yml) を参照してください。

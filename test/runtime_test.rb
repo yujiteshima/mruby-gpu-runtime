@@ -1231,6 +1231,21 @@ if Object.const_defined?(:GPURuntimeTest)
   end
   assert_true("and the device works after it", B.floats(2).write([1, 2]).read == [1.0, 2.0])
 
+  # No host memory for a buffer: mruby's own NoMemoryError, which it made when
+  # the state opened. mruby 3.4.0 and 4.0.0 drop its message in their first
+  # GC, and later versions keep it (README.md, "The Spinel form").
+  # test/spinel/test/errors_test.rb prints the two alike, so which one it is
+  # is checked here.
+  GC.start
+  message = begin
+    T.fail_then_raise(T::GPU_CORE_NO_MEMORY, "the message of the core")
+  rescue NoMemoryError => e
+    e.message
+  end
+  own_message = newer_mruby ? "Out of memory" : "NoMemoryError"
+  assert_true("GPU_CORE_NO_MEMORY raises mruby's own NoMemoryError, which reads #{own_message.inspect} after a GC",
+              message == own_message, message.inspect)
+
   # -- a gem with a core --
   #
   # binding_test.c is written as the binding of a gem whose core creates its

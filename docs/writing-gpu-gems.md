@@ -663,6 +663,8 @@ env:
   TEST_FILE: test/scale_test.rb
   FAIL_ON_SKIP: 'true'
   TEST_GEMS: ''
+  MRUBY_MASTER: 'false'      # 'true' also runs your suite on mruby's master branch
+  MRUBY_MASTER_CHECK: ''
   SPIRV_FILES: src/shader/*_spv.h
   SPIRV_TARGET_ENV: vulkan1.1
   SHADER_BUILD: make -C shader
@@ -690,7 +692,8 @@ What the workflow verifies automatically:
    (x86-64) and `ubuntu-24.04-arm`, sets `VK_ICD_FILENAMES` to the lavapipe ICD
    (`lvp_icd.x86_64.json` or `lvp_icd.json`), verifies mruby did *not* clone a
    duplicate copy of `GEM_NAME`, runs `TEST_FILE`, and runs it again with
-   `GPU_CORE_GC_STRESS=1`.
+   `GPU_CORE_GC_STRESS=1`. With `MRUBY_MASTER: 'true'`, one more job does the
+   same on mruby's `master`.
 
 For a minimal standalone example workflow without the downstream/Spinel jobs,
 see [`.github/workflows/minimal-gem.yml`](../.github/workflows/minimal-gem.yml).
