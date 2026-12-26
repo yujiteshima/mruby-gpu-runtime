@@ -628,7 +628,7 @@ env:
   CORE_SOURCES: ''           # Spinel 用コアを分離したら 'src/core/*.c'
   CORE_LIBRARIES: ''
   SPIN_TEST_DIR: ''          # Spinel バインディングを追加したら 'test/spinel'
-  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+  SPINEL_COMMIT: 77102de819c48bc24cfb2b5620b24b61f9fd3a3a
   TWIN_TESTS: ''
   GC_STRESS: 'true'
   DOWNSTREAM: ''

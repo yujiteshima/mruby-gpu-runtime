@@ -673,7 +673,7 @@ env:
   CORE_SOURCES: ''           # set to 'src/core/*.c' once you split out a Spinel core
   CORE_LIBRARIES: ''
   SPIN_TEST_DIR: ''          # set to 'test/spinel' once you add a Spinel binding
-  SPINEL_COMMIT: 4aba5e87db417f0a2dfc85a9422798738163a916
+  SPINEL_COMMIT: 77102de819c48bc24cfb2b5620b24b61f9fd3a3a
   TWIN_TESTS: ''
   GC_STRESS: 'true'
   DOWNSTREAM: ''
