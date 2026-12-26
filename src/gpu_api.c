@@ -190,8 +190,7 @@ void gpu_rt_context_limits(mrb_state *mrb, gpu_rt_context *ctx, gpu_rt_limits *o
 /* The free function of every Ruby object that owns a buffer: its GC
  * finalizer. It must not raise, and the core's release does not. */
 static void gpu_buffer_free(mrb_state *mrb, void *p) {
-  (void)mrb;
-  gpu_core_buffer_release((gpu_core_buffer *)p);
+  gpu_mrb_buffer_release(mrb, (gpu_core_buffer *)p);
 }
 
 const struct mrb_data_type gpu_buffer_type = {"GPU::NArray", gpu_buffer_free};
@@ -228,8 +227,7 @@ mrb_value gpu_rt_buffer_wrap(mrb_state *mrb, struct RClass *klass, gpu_rt_buffer
 }
 
 void gpu_rt_buffer_release(mrb_state *mrb, gpu_rt_buffer *buf) {
-  (void)mrb;
-  gpu_core_buffer_release(buf);
+  gpu_mrb_buffer_release(mrb, buf);
 }
 
 gpu_rt_buffer *gpu_rt_buffer_check(mrb_state *mrb, mrb_value obj) {

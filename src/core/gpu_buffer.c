@@ -65,6 +65,32 @@
  *     covers what the early GC does not see: memory that other programs
  *     hold, and what a buffer costs the device beyond its size.
  *
+ * mruby after 4.0.0 can also be told of memory outside its heap
+ * (mrb_gc_adjust_memory_usage), and then starts a GC of its own by it. The
+ * memory-adjust hook (gpu_core_set_memory_adjust) tells it: +size before the
+ * memory for a buffer is asked for, and -size when the buffer is released.
+ * The two GCs above stay as they are, behind it. What mruby's GC frees lowers
+ * mem_bytes, and with it the base, so the early GC starts only for what
+ * mruby has left: garbage of its old generation, freed buffers that wait for
+ * their batch (see below), or all of it when the program has turned mruby's
+ * part off (GC.malloc_threshold = 0). The rules of the report:
+ *
+ *   - It is `size` for every buffer, whether the memory comes from the
+ *     device or from the pool. A new object owns the bytes in both cases,
+ *     and only by freeing that object can a GC give them back. So mruby
+ *     counts what its objects own: not what waits in the pool or for the
+ *     batch, which no object owns any more.
+ *   - The buffer keeps what was reported for it (gc_reported_bytes), and its
+ *     release takes that back, once: also when the device went before it.
+ *   - It comes after the stress switch's collection: what that one frees
+ *     must not reach the pool (see below), and what a GC of mruby's own
+ *     frees does. And it comes before the early GC, which then sees what
+ *     mruby has left.
+ *   - A creation that fails takes it back. So does a creation that is about
+ *     to run the GC and try again, until that GC is done, as mruby's guide
+ *     asks (doc/guides/capi.md): the GC takes what is alive as the measure
+ *     for its next runs, and this buffer is not alive yet.
+ *
  * A buffer that a recorded dispatch still uses is not freed by its finalizer
  * but parked in the graveyard, until the batch has run. So after a GC the
  * batch may have to run (a wait with the reason :memory in GPU.profile)
@@ -228,6 +254,27 @@ static int stress_collecting = 0;
 
 void gpu_core_set_collect(gpu_core_collect_fn fn) {
   g_collect = fn;
+}
+
+static gpu_core_memory_adjust_fn g_memory_adjust = NULL;
+
+void gpu_core_set_memory_adjust(gpu_core_memory_adjust_fn fn) {
+  g_memory_adjust = fn;
+}
+
+/* Tell the binding's GC of a buffer of `size` bytes that is about to be
+ * created. It may run now, as in g_collect(). Returns what was reported: 0
+ * without a hook, for no bytes, and for more than its count (a ptrdiff_t)
+ * can take. */
+static size_t memory_report(VkDeviceSize size) {
+  if (!g_memory_adjust || size == 0 || size > (VkDeviceSize)PTRDIFF_MAX) return 0;
+  g_memory_adjust((int64_t)size);
+  return (size_t)size;
+}
+
+/* Take back what memory_report returned. Runs no GC. */
+static void memory_unreport(size_t reported) {
+  if (g_memory_adjust && reported > 0) g_memory_adjust(-(int64_t)reported);
 }
 
 /* Run a full GC, and then the batch if enough freed buffers wait for it:
@@ -404,6 +451,9 @@ VkDeviceSize gpu_storage_buffer_max(void) {
  * it may run, and the report of a failure. */
 static uint64_t g_next_buf_id = 1;
 
+static GpuBuffer *buffer_create(VkDeviceSize size, VkDeviceSize bytes, uint32_t usage,
+                                VkBufferUsageFlags vk_usage, size_t *reported);
+
 GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
   /* Rounding up below must not wrap: a size within 3 bytes of 2^64 would
    * get 4 bytes of memory and keep its size. */
@@ -445,13 +495,30 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
   if (usage & GPU_CORE_BUFFER_STORAGE) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   if (usage & GPU_CORE_BUFFER_UNIFORM) vk_usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 
-  /* The stress switch, then the early GC (see "Memory and the GC" above). */
+  /* The stress switch, then the report to the binding's GC, then the early
+   * GC (see "Memory and the GC" above). */
   if (g_ctx.gc_stress && g_collect) {
     const int outer = stress_collecting;
     stress_collecting = 1;
     g_collect();
     stress_collecting = outer;
   }
+  size_t reported = memory_report(size);
+  GpuBuffer *buf = buffer_create(size, bytes, usage, vk_usage, &reported);
+  if (!buf) {
+    memory_unreport(reported);
+    return NULL;
+  }
+  buf->gc_reported_bytes = reported;
+  return buf;
+}
+
+/* The early GC, and then the buffer: from the pool, or else a new one, with
+ * the GC and another try when the memory runs out. `bytes` is `size` in whole
+ * 32-bit words. *reported is what the binding's GC has been told for this
+ * buffer, and still is when this returns. NULL on failure. */
+static GpuBuffer *buffer_create(VkDeviceSize size, VkDeviceSize bytes, uint32_t usage,
+                                VkBufferUsageFlags vk_usage, size_t *reported) {
   int collected = 0;
   const VkDeviceSize step = memory_step(bytes);
   if (memory_step_passed(bytes, step)) {
@@ -477,6 +544,7 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
     buf->vk_usage = vk_usage;
     buf->mapped = 0;
     buf->stress_freed = 0;
+    buf->gc_reported_bytes = 0;   /* gpu_buffer_create_bytes sets it */
     buf->epoch = 0;   /* never bound; no batch can be waiting on it */
     buf->profile_mapped = 0;
     buf->dtype = GPU_CORE_DTYPE_FLOAT32;
@@ -525,7 +593,10 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
        * pool, so the next attempt takes one of them, or comes back here
        * and empties the pool. */
       if (!collected) {
+        memory_unreport(*reported);
+        *reported = 0;
         if (memory_collect(1, 0) != 0) return NULL;
+        *reported = memory_report(size);
         collected = 1;
         continue;
       }
@@ -563,7 +634,7 @@ GpuBuffer *gpu_buffer_create_bytes(VkDeviceSize size, uint32_t usage) {
  * With the switch on, a freed struct is not given back to malloc, where the
  * next buffer would get it. It is filled with GPU_STRESS_PATTERN and kept
  * until gpu_shutdown: sizes, extents and a dtype that no buffer has, and
- * GENERATION_FREED, the generation of no device. The cost is the struct (152
+ * GENERATION_FREED, the generation of no device. The cost is the struct (160
  * bytes on a 64-bit host) and a pointer to it, for every buffer freed while
  * the switch is on. */
 #define GPU_STRESS_PATTERN 0xA5
@@ -659,15 +730,19 @@ static long buffer_check(const GpuBuffer *buf, const char *op) {
  * the next gpu_flush, after the GPU is done with it. */
 void gpu_core_buffer_release(GpuBuffer *buf) {
   if (!buf) return;
-  if (!g_ctx.initialized) {   /* the device went first, and the memory with it */
-    free(buf);
-    return;
-  }
   if (buf->generation == GENERATION_FREED) {
     /* Freed twice, which only the stress switch shows. The struct is kept
      * already; kept again, it would be freed twice at the shutdown. */
     fprintf(stderr, "mruby-gpu-runtime: a buffer was released twice\n");
     abort();
+  }
+  /* Its owner gives it up here, whatever becomes of its memory below. */
+  const size_t reported = buf->gc_reported_bytes;
+  buf->gc_reported_bytes = 0;
+  memory_unreport(reported);
+  if (!g_ctx.initialized) {   /* the device went first, and the memory with it */
+    free(buf);
+    return;
   }
   if (buf->generation != g_ctx.generation) {
     /* Its device went first, and another one runs now. The checks below would

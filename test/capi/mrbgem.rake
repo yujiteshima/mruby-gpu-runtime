@@ -10,4 +10,12 @@ MRuby::Gem::Specification.new('mruby-gpu-runtime-capi-test') do |spec|
   spec.summary = 'Test bindings for the C API of mruby-gpu-runtime'
 
   spec.add_dependency 'mruby-gpu-runtime'
+
+  # Where mruby counts memory outside its heap, src/core_test.c reads the
+  # count (GPURuntimeTest.external_bytes). The runtime's mrbgem.rake looks for
+  # the function on its own, and the tests compare the two.
+  gc_h = File.join(MRUBY_ROOT, 'include/mruby/gc.h')
+  if File.file?(gc_h) && File.read(gc_h).include?('mrb_gc_adjust_memory_usage')
+    spec.cc.defines << 'GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE=1'
+  end
 end

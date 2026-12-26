@@ -75,6 +75,8 @@ typedef struct gpu_rt_buffer {
   int mapped;               /* between gpu_core_buffer_map and gpu_core_buffer_unmap */
   int stress_freed;         /* the stress switch's collection released it: its device buffer
                              * goes back to the device, not to the pool (gpu_buffer.c) */
+  size_t gc_reported_bytes; /* what the memory-adjust hook was told for this buffer when it was
+                             * created, and is told back when it is released; 0 = nothing */
   uint64_t id;              /* unique per creation, for profiler dependency tracking */
   struct gpu_rt_buffer *prev, *next;  /* the buffers in use (gpu_buffer.c) */
 } GpuBuffer;
@@ -317,6 +319,29 @@ long gpu_flush(GpuFlushReason why);
 long gpu_sync_buffer(GpuBuffer *buf);
 
 /* ---- gpu_buffer.c ---- */
+
+/* The memory-adjust hook: it tells the collector of the binding how many
+ * bytes of buffers its objects own, for a collector that schedules itself by
+ * memory outside its heap too (mruby after 4.0.0, with
+ * mrb_gc_adjust_memory_usage). See "Memory and the GC" in gpu_buffer.c.
+ *
+ * `delta` is +n before the core asks for the memory of a buffer of n bytes,
+ * and -n when that buffer is released, or when its creation fails. Every +n
+ * is followed by exactly one -n.
+ *
+ *   - With +n the hook may run a collection before it returns, like the
+ *     collect hook (gpu_core_set_collect). The finalizers then release
+ *     buffers, which calls the hook again, with their -n.
+ *   - With -n it must not run one, must not call the core and must not raise:
+ *     that call comes from finalizers too.
+ *
+ * With no hook (NULL, the default, and always in Spinel) nothing is reported.
+ *
+ * It is declared here and not in gpu_core.h, because only the runtime's own
+ * binding registers it. The buffers of every gem are created and released in
+ * gpu_buffer.c, so no other gem has to know of it. */
+typedef void (*gpu_core_memory_adjust_fn)(int64_t delta);
+void gpu_core_set_memory_adjust(gpu_core_memory_adjust_fn fn);
 
 /* Create a buffer of `size` bytes: float32, one dimension of size / 4
  * elements. gpu_core_buffer_create sets another dtype and shape afterwards.

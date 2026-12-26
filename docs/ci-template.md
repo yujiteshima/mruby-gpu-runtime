@@ -151,7 +151,7 @@ cc /tmp/core-main.c /tmp/gpu_*.o -lvulkan -o /tmp/core-alone
 
 ### `CORE_TESTS`
 
-C programs that call the core and nothing else, for what is easier to test in C than through a binding: when a handle is released, or what the core does between two devices. The job `Build the core alone` runs them after it has linked the core:
+C programs that call the core and nothing else, for what is easier to test in C than through a binding: when a handle is released, what the core does between two devices, or what it tells its hooks and in which order. The job `Build the core alone` runs them after it has linked the core:
 
 - It compiles each file with the files of `CORE_SOURCES`, with `-Wall -Werror`, AddressSanitizer and UndefinedBehaviorSanitizer, once with gcc and once with clang. The include path is the core's, so a program that needs another header of the repository includes it by a relative path. A pattern that matches nothing fails the job.
 - It runs each program on lavapipe twice: by itself, and with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`. With `GC_STRESS`, it does both once more with `GPU_CORE_GC_STRESS=1`.

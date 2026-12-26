@@ -11,8 +11,9 @@
  *     storage_limit_test.rb): test/spinel/gpu_runtime_test.rb defines the
  *     same functions and constants in Ruby for the binding for Spinel, so
  *     one program prints the same in mruby and in Spinel.
- *   - The tests of the stress switch, of the largest storage buffer, and of
- *     the profiler's timestamps in test/runtime_test.rb.
+ *   - The tests of the stress switch, of the largest storage buffer, of the
+ *     profiler's timestamps, and of what mruby's GC is told of the buffers in
+ *     test/runtime_test.rb.
  *
  * How a gem with a core uses the core and the two functions of
  * gpu_runtime.h, "A gem with a core", is binding_test.c.
@@ -26,10 +27,11 @@
 #include <errno.h>
 #include <stdlib.h>
 
-/* Defined in src/gpu_profile.c for test/capi only; not in gpu_core.h or
- * gpu_runtime.h. */
+/* Defined in src/gpu_profile.c and in src/gpu_runtime.c for test/capi only;
+ * not in gpu_core.h or gpu_runtime.h. */
 int gpu_profile_test_set_timestamps(const uint64_t *ts, uint32_t count,
                                     float period, uint32_t valid_bits);
+int gpu_mrb_test_adjusts_memory(void);
 
 /* GPURuntimeTest.fail_then_raise(kind, format, a = "", b = "", c = "")
  * Records a failure with gpu_core_fail, as the core records its own, and
@@ -148,6 +150,24 @@ static mrb_value t_core_buffer_size(mrb_state *mrb, mrb_value self) {
   return mrb_int_value(mrb, (mrb_int)bytes);
 }
 
+/* GPURuntimeTest.gc_adjust_memory_usage? -> whether the runtime was built to
+ * report its buffers to mruby's GC, with mrb_gc_adjust_memory_usage()
+ * (GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE in the runtime's mrbgem.rake). */
+static mrb_value t_gc_adjust_memory_usage(mrb_state *mrb, mrb_value self) {
+  return mrb_bool_value(gpu_mrb_test_adjusts_memory() != 0);
+}
+
+/* GPURuntimeTest.external_bytes -> the bytes outside its heap that the GC of
+ * this state counts as owned by its objects, or nil when this mruby has no
+ * such count. */
+static mrb_value t_external_bytes(mrb_state *mrb, mrb_value self) {
+#ifdef GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE
+  return mrb_int_value(mrb, (mrb_int)mrb->gc.ext_bytes);
+#else
+  return mrb_nil_value();
+#endif
+}
+
 /* GPURuntimeTest.gc_stress? -> whether GPU_CORE_GC_STRESS turned the core's
  * stress switch on. GPU.memory leaves it out, and the core knows it once the
  * device has started, so this starts the device. */
@@ -164,10 +184,12 @@ static mrb_value t_gc_stress(mrb_state *mrb, mrb_value self) {
  * stress switch collects. Read before anything can run mruby's own GC: the
  * new buffer is released at once instead of wrapped. Call it with
  * GPU.gc_threshold = 0 and no memory limit, so that no GC of the core's runs
- * either. Without the switch the old buffer is alive throughout, and the
- * first three are true; with it they are true only if the old struct was
- * kept and its device buffer did not go to the pool. The fourth is whether
- * the old buffer was freed: with the switch it must be. */
+ * either, and with GC.malloc_threshold = 0 where mruby has it, so that the
+ * report of the new buffer starts none. Without the switch the old buffer is
+ * alive throughout, and the first three are true; with it they are true only
+ * if the old struct was kept and its device buffer did not go to the pool.
+ * The fourth is whether the old buffer was freed: with the switch it must
+ * be. */
 static mrb_value t_dangling(mrb_state *mrb, mrb_value self) {
   gpu_rt_context *ctx = gpu_rt_context_get(mrb);
   struct RClass *buffer_class =
@@ -200,6 +222,8 @@ void core_test_init(mrb_state *mrb, struct RClass *t) {
   mrb_define_module_function(mrb, t, "last_error_vk_result", t_last_error_vk_result, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "last_error_operation", t_last_error_operation, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "last_error_reason", t_last_error_reason, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "gc_adjust_memory_usage?", t_gc_adjust_memory_usage, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "external_bytes", t_external_bytes, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "gc_stress?", t_gc_stress, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "dangling", t_dangling, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "limit_storage_buffers", t_limit_storage_buffers, MRB_ARGS_REQ(1));

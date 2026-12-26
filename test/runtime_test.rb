@@ -766,6 +766,19 @@ if Object.const_defined?(:GPURuntimeTest)
     ng(label, "expected #{klass}, but nothing was raised")
   end
 
+  # The master branch of mruby, after the release of 4.0.0.
+  newer_mruby = (MRUBY_VERSION.split(".").map { |v| v.to_i } <=> [4, 1]) >= 0
+
+  # That one also starts its GC by bytes: those that mrb_malloc hands out, and
+  # those of the buffers, which the runtime reports to it (the last section
+  # below). The tests of the GCs that the runtime starts need garbage that
+  # waits for those, so there they turn mruby's off: with
+  # GC.malloc_threshold = 0 mruby counts the bytes and starts nothing.
+  malloc_threshold = GC.respond_to?(:malloc_threshold) ? GC.malloc_threshold : nil
+  only_the_runtime_collects = lambda do |on|
+    GC.malloc_threshold = on ? 0 : malloc_threshold if malloc_threshold
+  end
+
   # -- version --
   major, minor = T.api_version
   assert_true("gpu_rt_require accepts the version it was built with", T.require_api(major, minor))
@@ -803,6 +816,7 @@ if Object.const_defined?(:GPURuntimeTest)
   GC.start
   held = { buffers: GPU.memory[:buffers], pipelines: T.pipeline_count, pending: T.pending }
   if held.values.all? { |v| v == 0 }
+    only_the_runtime_collects.call(true)
     T.open_and_close_state
     GPU.device = expected[:index] if default_fails
     GPU.gc_threshold = 0
@@ -844,6 +858,7 @@ if Object.const_defined?(:GPURuntimeTest)
       ng("a gem's binding that creates buffers through the core gets the GC with gpu_mrb_collect_for",
          "this state holds #{held.inspect} on the device, so another state is not closed")
     end
+    only_the_runtime_collects.call(false)
     prof = GPU.profile { a = B.floats(256); T.inc(a); a.read }
     assert_true("and GPU.profile still records what runs",
                 prof.is_a?(GPU::Profile) && prof.dispatches.map { |x| x[:label] } == ["inc"],
@@ -1882,7 +1897,8 @@ if Object.const_defined?(:GPURuntimeTest)
   #
   # The tests that count the runtime's GCs need buffers that stay until the
   # runtime frees them. After GC.start, mruby runs no GC of its own for a
-  # while, so that holds in a normal build. In a build with MRB_GC_STRESS,
+  # while, so that holds in a normal build, with only_the_runtime_collects up
+  # to the last section. In a build with MRB_GC_STRESS,
   # mruby runs a full GC at every allocation and frees them first, and with
   # GPU_CORE_GC_STRESS=1 the core collects before every creation of a buffer:
   # `lazy` is then false, and those tests only check that nothing fails and
@@ -1892,6 +1908,7 @@ if Object.const_defined?(:GPURuntimeTest)
   n = 1 << 16                                   # floats in one buffer: 256 KiB
   seq = (0...8).to_a
   fill = lambda { |b| b.write(Array.new(n, 0.0)); b }
+  only_the_runtime_collects.call(true)
   GPU.gc_threshold = 0
   GC.start
   T.sync
@@ -1925,11 +1942,16 @@ if Object.const_defined?(:GPURuntimeTest)
   # new one (test/spinel/test/dangling_test.rb runs the same in Spinel).
   # Without the switch the old one is alive throughout. GPU.gc_threshold is
   # 0 here, and there is no limit: no GC of the core's runs in between.
+  # In a build with MRB_GC_STRESS, mruby's own GC runs when the new buffer is
+  # reported to it (mruby 4.1). It frees the old one like any other buffer, to
+  # the pool, and the new one may then be made of it.
   GPU.pool_limit = 0                            # an empty pool that takes what is freed
   GPU.pool_limit = nil
   own_struct, own_memory, reads_old, freed = T.dangling
+  freed_by_mruby = freed && !lazy && !core_stress
   assert_true("a new buffer has a struct and a device buffer of its own, and the handle of a freed one does not read as it",
-              own_struct && own_memory && reads_old, [own_struct, own_memory, reads_old].inspect)
+              freed_by_mruby || (own_struct && own_memory && reads_old),
+              [own_struct, own_memory, reads_old, freed].inspect)
   assert_true("with GPU_CORE_GC_STRESS=1, the collection before the new buffer freed the old one",
               !core_stress || freed)
 
@@ -2443,6 +2465,222 @@ if Object.const_defined?(:GPURuntimeTest)
   GPU.gc_threshold = nil
   GPU.memory_limit = nil
   GPU.pool_limit = nil
+
+  # -- mruby's own GC and the buffers --
+  #
+  # mruby after 4.0.0 counts memory outside its heap that its objects own
+  # (mrb_gc_adjust_memory_usage), and starts its GC by that count. The runtime
+  # reports every buffer to it: the bytes that were asked for, before it gets
+  # the memory for them, and the same taken back when the buffer is released
+  # or cannot be created (README.md, "Memory and the GC"). The order of these
+  # calls is tested in C, in test/core/memory_adjust_test.c.
+  #
+  # This section comes last, because it shuts the device down, for a
+  # peak_bytes that starts from 0. GC.malloc_threshold is still 0
+  # (only_the_runtime_collects) until a test sets another. And it is a block,
+  # because the top level of this file has no room for it: mruby 3.4.0 and
+  # 4.0.0 cannot compile a jump past 32 KiB of code in one piece.
+  1.times do
+    reports = T.gc_adjust_memory_usage?
+    if newer_mruby
+      assert_true("mruby #{MRUBY_VERSION} has mrb_gc_adjust_memory_usage, and the runtime is built to use it",
+                  reports && T.external_bytes.is_a?(Integer), [reports, T.external_bytes].inspect)
+    else
+      assert_true("mruby #{MRUBY_VERSION} has no mrb_gc_adjust_memory_usage, and the runtime is built without it",
+                  !reports && T.external_bytes.nil?, [reports, T.external_bytes].inspect)
+    end
+    next unless reports
+
+    # What mruby counts beyond the buffers of the objects that are alive.
+    # Garbage counts until its finalizer has run, so the GC runs first.
+    excess = lambda do
+      GC.start
+      alive = 0
+      ObjectSpace.each_object(B) { |buf| alive += buf.bytesize }
+      T.external_bytes - alive
+    end
+    assert_exact = lambda do |label, also = true, detail = nil|
+      extra = excess.call
+      assert_true(label, also && extra == 0, "#{extra} bytes more than the live buffers have#{detail && ", #{detail}"}")
+    end
+    another_state = lambda do |&inside|
+      T.open_and_close_state(&inside)
+      GPU.device = expected[:index] if default_fails
+      GPU.gc_threshold = 0                       # closing a state forgets both
+    end
+    u8, f32 = T::GPU_CORE_DTYPE_UINT8, T::GPU_CORE_DTYPE_FLOAT32
+    storage, uniform = T::GPU_CORE_BUFFER_STORAGE, T::GPU_CORE_BUFFER_UNIFORM
+    GPU.gc_threshold = 0
+    assert_exact.call("after all of the tests above, mruby counts the bytes of the buffers that are alive, and none more")
+
+    kept = [B.typed(u8, [5]), B.floats(1000), T.core_floats(1000), B.with_usage(64, uniform), B.floats(0)]
+    sizes = kept.map { |buf| buf.bytesize }
+    assert_exact.call("a buffer counts the bytes that were asked for, also one that a gem's core created",
+                      sizes == [5, 4000, 4000, 64, 0] && T.external_bytes >= 8069, sizes.inspect)
+    kept = nil
+    assert_exact.call("until the GC frees it")
+    B.create_and_release(4096)
+    T.core_buffer_size(4096, storage, f32)
+    assert_exact.call("or until C code releases it")
+
+    refused = [-> { B.with_usage(16, 0) }, -> { B.typed(u8, [4], 12) }, -> { B.with_usage(over, storage) },
+               -> { B.typed(u8, [4294967295, 641, 6700417]) }, -> { T.core_buffer(over, storage) }]
+    raised = refused.map { |f| raised_by(&f)[0] }
+    assert_exact.call("a description that is refused counts nothing", raised == [ArgumentError] * 5, raised.inspect)
+    no_memory = [-> { B.typed(f32, [1 << 20, 1 << 28], 0, -1, uniform) },   # more than the device has
+                 -> { GPU.memory_limit = 1; B.floats(n) },                  # more than the limit allows
+                 -> { T.core_floats(n) }]                                   # the same for a gem's core
+    raised = no_memory.map { |f| raised_by(&f)[0] }
+    GPU.memory_limit = nil
+    assert_exact.call("nor does a buffer that there is no memory for, after the GC and the second try",
+                      raised == [GPU::OutOfMemoryError] * 3, raised.inspect)
+
+    # The pool and the batch. A new object owns memory from the pool as it
+    # owns new memory, and nothing owns what waits in the pool or for the batch.
+    settle.call
+    h0 = GPU.memory[:pool_hits]
+    wrong = 0
+    4.times do
+      buf = B.floats(n)
+      wrong += 1 unless excess.call == 0
+      buf = nil
+      wrong += 1 unless excess.call == 0
+    end
+    assert_true("a buffer counts the same when its memory comes from the pool, and not while it waits there",
+                wrong == 0 && GPU.memory[:pool_hits] >= h0 + 3, "#{wrong} of 8 counts are wrong")
+    held = GPU.memory[:bytes]
+    1.times { T.inc(B.floats(n)) }
+    waiting = [excess.call, T.pending, GPU.memory[:bytes] - held]
+    T.sync
+    assert_exact.call("a freed buffer that waits for its batch is taken back when it is freed, and not again after the batch",
+                      waiting == [0, 1, per] && GPU.memory[:bytes] == held, waiting.inspect)
+
+    # The retry, where the runtime's GC makes room and the creation succeeds.
+    GPU.memory_limit = settle.call + 8 * per
+    r0 = GPU.memory[:gc_retries]
+    50.times { B.floats(n) }
+    retries = GPU.memory[:gc_retries] - r0
+    assert_exact.call("a creation that succeeds after the runtime's GC counts once", !lazy || retries > 0, "#{retries} retries")
+    GPU.memory_limit = nil
+
+    # A state's count is its own. This state's GC may free a buffer while
+    # another state is the last that has asked for one, or when none is named
+    # (src/gpu_runtime.c); and when the device has gone, or the next one runs.
+    kept = B.floats(n)
+    inside = nil
+    another_state.call do
+      kept = nil
+      inside = excess.call
+    end
+    assert_exact.call("a buffer that is freed while another state is open is taken back from the state that owns it",
+                      inside == 0, "#{inside} while it was open")
+    another_state.call do
+      kept = B.floats(n)
+      inside = excess.call
+    end
+    assert_exact.call("one that is created then counts for the state that asks, also when its device has gone",
+                      inside == 0 && T.external_bytes >= n * 4, "#{inside} while it was open")
+    kept = nil
+    assert_exact.call("until it is freed, with no device")
+    kept = B.floats(n)
+    another_state.call
+    later = B.floats(n)                          # on the next device
+    both = excess.call
+    kept = nil
+    assert_exact.call("or with the next device running", both == 0 && later.count == n, both.inspect)
+    later = nil
+
+    # mruby's GC alone: the runtime starts one only when an allocation fails.
+    # 1200 buffers of 256 KiB are 300 MiB. mruby runs a minor GC for each
+    # GC.malloc_threshold bytes that are added, and a full one when what is
+    # alive reaches four times as much (more in a large heap).
+    [1 << 20, malloc_threshold].each do |threshold|
+      next if threshold == 0                     # built with MRB_GC_MALLOC_THRESHOLD=0
+      another_state.call
+      GC.malloc_threshold = threshold
+      GC.start
+      m0 = GPU.memory
+      most = 0
+      1200.times do
+        B.floats(n)
+        bytes = GPU.memory[:bytes]
+        most = bytes if bytes > most
+      end
+      m1 = GPU.memory
+      name = "with GC.malloc_threshold at #{threshold >> 20} MiB"
+      puts "NOTE  #{name}, 300 MiB of temporaries held at most #{most >> 10} KiB, and #{m1[:peak_bytes] >> 10} KiB with the pool"
+      assert_true("#{name}, mruby's GC frees the buffers that nothing keeps",
+                  m1[:peak_bytes] >= most && m1[:peak_bytes] <= m0[:peak_bytes] + 4 * threshold,
+                  "#{most} bytes in use, #{m1[:peak_bytes]} with the pool")
+      assert_true("#{name}, the runtime starts none, and no allocation fails",
+                  m1[:gc_runs] == m0[:gc_runs] && m1[:gc_retries] == m0[:gc_retries], "#{m0.inspect} -> #{m1.inspect}")
+      created = m1[:pool_misses] - m0[:pool_misses]
+      assert_true("#{name}, the freed buffers are used again",
+                  core_stress || created <= 4 * threshold / per, "the device created #{created} of 1200")
+      assert_exact.call("#{name}, the count is right after them")
+    end
+
+    # Without it they stay, so it was mruby's GC that freed them.
+    GC.malloc_threshold = 0
+    held = settle.call
+    before = T.external_bytes
+    r0 = GPU.memory[:gc_runs]
+    40.times { B.floats(n) }
+    stay = [GPU.memory[:bytes] - held, T.external_bytes - before, GPU.memory[:gc_runs] - r0]
+    assert_true("with both thresholds at 0 the buffers stay, and mruby still counts them",
+                !lazy || stay == [40 * per, 40 * n * 4, 0], stay.inspect)
+
+    # Both together: the one whose threshold is reached first frees the
+    # buffers, and leaves nothing to the other.
+    [[1, 16, "mruby's"], [16, 1, "the runtime's"]].each do |mrubys, runtimes, whose|
+      GC.malloc_threshold = mrubys << 20
+      GPU.gc_threshold = runtimes << 20
+      held = settle.call
+      r0 = GPU.memory[:gc_runs]
+      most = 0
+      200.times do
+        B.floats(n)
+        most = GPU.memory[:bytes] if GPU.memory[:bytes] > most
+      end
+      runs = GPU.memory[:gc_runs] - r0
+      assert_true("with GC.malloc_threshold at #{mrubys} MiB and GPU.gc_threshold at #{runtimes} MiB, #{whose} GC keeps 50 MiB of temporaries within 4 MiB",
+                  most - held <= 4 << 20 && (!lazy || (mrubys < runtimes ? runs == 0 : runs >= 40)),
+                  "#{most - held} bytes, #{runs} GCs of the runtime")
+    end
+
+    # Only the runtime runs the batch. mruby's GC frees the objects of these
+    # temporaries, but their memory waits for the batch that uses them, until
+    # it holds a GPU.gc_threshold's worth.
+    GC.malloc_threshold = 1 << 20
+    GPU.gc_threshold = 4 * per
+    held = settle.call
+    most = 0
+    prof = GPU.profile do
+      40.times do
+        T.inc(B.floats(n))
+        most = GPU.memory[:bytes] if GPU.memory[:bytes] > most
+      end
+    end
+    waits = prof.waits.map { |w| w[:reason] }
+    prof = nil
+    assert_exact.call("freed buffers that wait for their batch are still the runtime's to get back",
+                      waits.include?(:memory) && most - held <= 9 * per, "#{most - held} bytes, #{waits.inspect}")
+
+    # While the GC is disabled mruby counts, and starts nothing.
+    GPU.gc_threshold = 0
+    settle.call
+    before = T.external_bytes
+    GC.disable
+    10.times { B.floats(n) }
+    disabled = T.external_bytes - before
+    GC.enable
+    B.floats(n)
+    enabled = T.external_bytes - before
+    assert_exact.call("with GC.disable the buffers count and stay, and the next one after GC.enable starts the GC",
+                      disabled == 10 * n * 4 && enabled <= 2 * n * 4, [disabled, enabled].inspect)
+    GPU.gc_threshold = nil
+  end
+  only_the_runtime_collects.call(false)
 else
   puts
   puts "SKIP the C API tests: this mruby was built without test/capi (see the top of this file)"

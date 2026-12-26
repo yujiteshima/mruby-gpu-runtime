@@ -738,15 +738,20 @@ static mrb_value t_raise_error(mrb_state *mrb, mrb_value self) {
 /* GPURuntimeTest.open_and_close_state: opens another mrb_state and closes it
  * again, as a program with two states does when it is done with one. Every
  * gem's final function then runs for that state, and the runtime's must leave
- * this one as it was: the GC that the runtime starts, and the profiler.
+ * this one as it was: the GC that the runtime starts, and the profiler. A
+ * block runs in this state while the other one is open. (If it raises, the
+ * other state stays open.)
  *
  * Closing a state also shuts the device down, as the runtime has always done,
  * and the final function of this gem releases the pipelines above. What this
  * state has recorded is dropped then, and its buffers and pipelines have no
  * device any more: using one raises GPU::Error. */
 static mrb_value t_open_and_close_state(mrb_state *mrb, mrb_value self) {
+  mrb_value block = mrb_nil_value();
+  mrb_get_args(mrb, "&", &block);
   mrb_state *other = mrb_open();
   if (!other) mrb_raise(mrb, E_RUNTIME_ERROR, "mrb_open failed");
+  if (!mrb_nil_p(block)) mrb_yield(mrb, block, self);
   mrb_close(other);
   return mrb_nil_value();
 }
@@ -783,7 +788,7 @@ void mrb_mruby_gpu_runtime_capi_test_gem_init(mrb_state *mrb) {
   mrb_define_module_function(mrb, t, "max_dims", t_max_dims, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, t, "widen", t_widen, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, t, "device_env", t_device_env, MRB_ARGS_NONE());
-  mrb_define_module_function(mrb, t, "open_and_close_state", t_open_and_close_state, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, t, "open_and_close_state", t_open_and_close_state, MRB_ARGS_BLOCK());
   core_test_init(mrb, t);
   binding_test_init(mrb, t);
 

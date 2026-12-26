@@ -241,6 +241,8 @@ This was built and measured ([experiment 2](#15-experiments)). A loop makes two 
 
 With the hook both forms behave the same, to the buffer, because one piece of code decides. mruby 3.4.0 gives the same three numbers. `GC.start` inside the callback runs the finalizers before it returns, so the memory is back when the core tries again. A limit on memory (`GPU.memory_limit=`) raised `GPU::OutOfMemoryError` after the same number of arrays in both forms.
 
+**Since then: a second hook, for mruby only.** mruby after 4.0 has `mrb_gc_adjust_memory_usage()` ([mruby/mruby#8132](https://github.com/mruby/mruby/pull/8132)), so that its own GC can count what the buffers hold. The core reports each buffer through `gpu_core_set_memory_adjust`: its size before it is created, and the same size, negative, when it is released or could not be created. The policy above stays as it is, behind it. Spinel offers a package no function for that (none was found in `77102de8`), so its binding sets no hook. That is why the hook is declared in `src/core/gpu_core_internal.h`, and `gpu_core.h`, which the other gems copy, did not change. See README.md, "mruby after 4.0: its own GC counts the buffers".
+
 **One rule for the bindings.** The hook runs inside `gpu_core_buffer_create`, so inside a core function. An array that the function is using must be reachable at that moment, or its finalizer frees a buffer in use. In mruby the arguments and `self` are on the VM stack. In Spinel the rule is: *an array whose handle is passed to a core function is held in a local variable, in `self` or in an argument until the call returns.*
 
 ```ruby
@@ -265,7 +267,7 @@ Today's `gpu_rt_*` API in `include/gpu_runtime.h` is the model. The core API is 
 | Pipelines | create from SPIR-V, release, count | The reason for a failure is in the last-error record |
 | Dispatch | record a dispatch, sync, pending, sync mode | The descriptor struct stays: other cores call this, Ruby does not |
 | Memory | bytes held, heap, step, limit, counters of collections | `GPU.memory`, `GPU.gc_threshold=`, `GPU.memory_limit=` |
-| Hooks | collect | [Device memory](#device-memory) |
+| Hooks | collect; since then also the report of what a buffer holds, for mruby only | [Device memory](#device-memory) |
 | Errors | the record, `gpu_core_fail` | [Errors](#4-errors) |
 | Profiler | begin, end, and the records as plain structs: dispatches, waits, transfers; the table as text; the trace as JSON written by C | Today `gpu_profile.c` builds Ruby Hashes and Arrays (116 of its 722 lines use mruby's API). The collection of records is core. Building the Ruby objects is binding |
 | Buffer pool | inside the core | Being written now. It sits below both bindings, so both forms get it. Its memory counts in the bytes held |

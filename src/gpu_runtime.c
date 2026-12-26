@@ -9,6 +9,11 @@
 #include <mruby/array.h>
 #include <mruby/hash.h>
 #include <mruby/string.h>
+#ifdef GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE   /* mrbgem.rake looks for it */
+#include <mruby/gc.h>
+#endif
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -30,8 +35,55 @@ static int gpu_mrb_collect(void) {
   return 1;
 }
 
+/* ---- The memory-adjust hook (gpu_core_set_memory_adjust) ----
+ *
+ * mruby after 4.0.0 counts memory outside its heap that its objects own, and
+ * starts its GC by it: a minor GC for each GC.malloc_threshold bytes that
+ * are added, and a full one when what is alive has doubled. The core reports
+ * each buffer: when it is created, which may run the GC, and when it is
+ * released, which never does (gpu_buffer.c, "Memory and the GC").
+ *
+ * The count is a state's own, so what was added for a state must be taken
+ * back from the same one. A buffer is created for the state that is named
+ * (gpu_mrb_collect_for), and released for the state that says so, which
+ * another one may have been named after: gpu_mrb_buffer_release names it for
+ * the length of the release. The hook is registered while a state is named.
+ * So a buffer that is created for no state is not reported, and nothing is
+ * reported to a state that is gone. */
+
+#ifdef GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE
+static void gpu_mrb_memory_adjust(int64_t delta) {
+  const ptrdiff_t diff = (ptrdiff_t)delta;
+  if (!g_mrb || diff != delta) return;   /* the core reports nothing a ptrdiff_t cannot hold */
+  mrb_gc_adjust_memory_usage(g_mrb, diff);
+}
+#endif
+
 void gpu_mrb_collect_for(mrb_state *mrb) {
   g_mrb = mrb;
+#ifdef GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE
+  gpu_core_set_memory_adjust(mrb ? gpu_mrb_memory_adjust : NULL);
+#endif
+}
+
+void gpu_mrb_buffer_release(mrb_state *mrb, gpu_core_buffer *buf) {
+#ifdef GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE
+  mrb_state *const named = g_mrb;
+  gpu_mrb_collect_for(mrb);
+  gpu_core_buffer_release(buf);
+  gpu_mrb_collect_for(named);
+#else
+  (void)mrb;
+  gpu_core_buffer_release(buf);
+#endif
+}
+
+int gpu_mrb_test_adjusts_memory(void) {
+#ifdef GPU_MRB_HAS_GC_ADJUST_MEMORY_USAGE
+  return 1;
+#else
+  return 0;
+#endif
 }
 
 /* Start the device, or raise why it cannot start. */
@@ -360,9 +412,13 @@ void mrb_mruby_gpu_runtime_gem_init(mrb_state *mrb) {
  * functions for every state, and the states still open need them: without them
  * a state would get no GC when a buffer does not fit, and GPU.profile would
  * have nothing to record with. Only the state that closes is forgotten, so
- * that the collect hook never runs the GC of a state that is gone. The next
- * buffer that another state asks for sets it again (gpu_rt_buffer_create). */
+ * that the collect hook never runs the GC of a state that is gone, and the
+ * memory-adjust hook, which reports to that state, is unregistered with it.
+ * The next buffer that another state asks for sets both again
+ * (gpu_rt_buffer_create). The heap of the closing state is freed after this:
+ * the free function of its buffers names it for each release, and only the
+ * count of a state that still exists is lowered. */
 void mrb_mruby_gpu_runtime_gem_final(mrb_state *mrb) {
   gpu_core_shutdown();   /* calls the profiler's shutdown hook */
-  if (g_mrb == mrb) g_mrb = NULL;
+  if (g_mrb == mrb) gpu_mrb_collect_for(NULL);
 }
