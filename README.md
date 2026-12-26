@@ -9,7 +9,7 @@
 The Vulkan core of mruby-gpu-narray now lives here: device and queue setup, buffers and their memory, the descriptor layouts, pipeline creation, and the deferred batch that records dispatches and submits them once. So do the `GPU` module functions about the device and the batch: `GPU.info`, `GPU.device_name`, `GPU.sync`, `GPU.pending`, `GPU.sync_mode` and `GPU.memory`.
 
 - The C API is `include/gpu_runtime.h` (backed by the plain C core in `src/core/gpu_core.h`): opaque handles for the context, buffers and pipelines, and functions that start with `gpu_rt_`. It is at API version 0.1 and **may change during `0.x`**; see [Writing a gem on the C API](#writing-a-gem-on-the-c-api).
-- Release history is tracked in [`CHANGELOG.md`](CHANGELOG.md) (`v0.2.0` pending tag; `v0.1.0` tagged at `6cb106b`). Draft `mruby/mgem-list` registration details are in [`docs/mgem-list.md`](docs/mgem-list.md).
+- Release history is tracked in [`CHANGELOG.md`](CHANGELOG.md): `v0.2.0` is tagged at `5ce773c`, and `v0.1.0` at `6cb106b`. The gem has been on [mgem-list](https://github.com/mruby/mgem-list) since 2026-12-25 ([mruby/mgem-list#583](https://github.com/mruby/mgem-list/pull/583)), so a gem that depends on it needs only its name; see [Depending on it](#depending-on-it) and [`docs/mgem-list.md`](docs/mgem-list.md).
 - A pipeline's layout is described by value: the number of storage buffers, the number of uniform buffers and the size of the push constants, up to what the device allows (`gpu_rt_context_limits`).
 - Pipelines are cached. The same SPIR-V with the same layout is compiled once, however many times it is asked for.
 - Each buffer has a `VkDeviceMemory` of its own. A freed buffer waits in a pool, and the next buffer of its size takes it, so a loop that makes the same temporaries in every round stops asking the device for memory; see [The buffer pool](#the-buffer-pool).
@@ -342,13 +342,19 @@ GPU.memory
 
 ## Depending on it
 
-mruby-gpu-narray builds on this gem, and mruby-gpu-kernel and the coming image and camera gems will too. Until this gem is on mgem-list (see [`docs/mgem-list.md`](docs/mgem-list.md)), such a gem names the GitHub repository and the branch in its `mrbgem.rake`:
+mruby-gpu-narray, mruby-gpu-kernel, mruby-gpu-image and mruby-gpu-camera build on this gem. It is on mgem-list (see [`docs/mgem-list.md`](docs/mgem-list.md)), so such a gem names it in its `mrbgem.rake`, and mruby finds the repository and the branch there:
+
+```ruby
+spec.add_dependency 'mruby-gpu-runtime'
+```
+
+To build on a fork or on another branch, name both:
 
 ```ruby
 spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
 ```
 
-Keep `branch: 'main'`. Without it, mruby clones `master`, which this repository does not have, and the build stops.
+Always give the branch in that form. Without it, mruby clones `master`, which this repository does not have, and the build stops.
 
 mruby reads this line only when the build configuration does not list mruby-gpu-runtime itself. A build that lists it by path never fetches it, so a wrong line goes unnoticed there. Check the line once with a build configuration that leaves mruby-gpu-runtime out, as mruby-gpu-narray's CI does.
 
@@ -382,7 +388,7 @@ A GPU gem includes one header, `<gpu_runtime.h>`, and never calls Vulkan itself.
 In `mrbgem.rake` the gem needs only the dependency. The include path and the Vulkan loader come with it:
 
 ```ruby
-spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
+spec.add_dependency 'mruby-gpu-runtime'
 ```
 
 [`test/capi`](test/capi) is a small gem written this way, with its shaders embedded as SPIR-V, as the next section describes.

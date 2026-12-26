@@ -1,56 +1,63 @@
-# Registering `mruby-gpu-runtime` in `mruby/mgem-list`
+# `mruby-gpu-runtime` in `mruby/mgem-list`
 
-This document holds the ready-to-submit `.gem` entry and submission checklist
-for [`mruby/mgem-list`](https://github.com/mruby/mgem-list).
+`mruby-gpu-runtime` has been registered in
+[`mruby/mgem-list`](https://github.com/mruby/mgem-list) since 2026-12-25
+([mruby/mgem-list#583](https://github.com/mruby/mgem-list/pull/583)). mruby
+finds it by its name:
 
-> [!NOTE]
-> The `.gem` entry intentionally avoids `: ` inside the `description` value
-> (unlike `spec.summary` in `mrbgem.rake`, which contains `gems: device`),
-> because an unquoted `: ` in a YAML plain scalar fails to parse.
+```ruby
+spec.add_dependency 'mruby-gpu-runtime'    # in the mrbgem.rake of a gem that needs it
+conf.gem mgem: 'mruby-gpu-runtime'         # in a build_config.rb
+```
+
+mruby then clones the branch that the entry names, `main`, not a release tag.
+Checked with mruby 3.4.0 and 4.0.0.
 
 ## `mruby-gpu-runtime.gem`
+
+The entry, as it was merged:
 
 ```yaml
 name: mruby-gpu-runtime
 description: Vulkan Compute runtime shared by mruby GPU gems (device, buffers, batched dispatch)
 author: Yuji Teshima
-license: MIT
 website: https://github.com/yujiteshima/mruby-gpu-runtime
 protocol: git
 repository: https://github.com/yujiteshima/mruby-gpu-runtime.git
 branch: main
+license: MIT
 ```
 
-Field check against `mruby/mgem-list`'s `README.md` format:
+- `name`, `author` and `license` are those of `mrbgem.rake`.
+- `description` has no `: ` (unlike `spec.summary` in `mrbgem.rake`, which
+  contains `gems: device`): an unquoted `: ` in a YAML plain scalar fails to
+  parse.
+- `branch` is needed because the default branch is `main`, not `master`.
 
-- `name`: matches `MRuby::Gem::Specification.new('mruby-gpu-runtime')` in
-  `mrbgem.rake` and uses lowercase dash-separated naming with the `mruby-`
-  prefix.
-- `description`: concise summary with no unquoted `: ` sequence.
-- `author`: matches `spec.authors` in `mrbgem.rake`.
-- `license`: matches `spec.license` (`MIT`) and `LICENSE`.
-- `website` / `repository`: point to the canonical GitHub repository.
-- `protocol`: `git`.
-- `branch`: `main` (required because the default branch is `main`, not
-  `master`).
+The entry has no version, so a release changes nothing in it.
 
-## Submission steps (for the maintainer)
+## Changing the entry
 
-1. Confirm the release state first: `v0.2.0` is tagged on `main` (with matching
-   `mrbgem.rake` and `spin.toml` versions; `v0.1.0` remains at `6cb106b`).
-2. Fork [`mruby/mgem-list`](https://github.com/mruby/mgem-list) (or update your
-   existing fork from `upstream/master`).
-3. Add the YAML above as `mruby-gpu-runtime.gem` at the root of the fork.
-4. Validate YAML parsing locally (and run `pre-commit` if installed):
+1. Fork [`mruby/mgem-list`](https://github.com/mruby/mgem-list), or update your
+   fork from `upstream/master`.
+2. Edit `mruby-gpu-runtime.gem` at the root of the fork.
+3. Check that it parses (and run `pre-commit` if it is installed):
 
    ```sh
    ruby -ryaml -e 'p YAML.safe_load(File.read("mruby-gpu-runtime.gem"))'
    ```
 
-5. Commit and push to a branch on your fork, then open a pull request against
+4. Push a branch to your fork and open a pull request against
    `mruby/mgem-list` (`master`).
-6. After the PR is merged into `mruby/mgem-list`, dependent gems
-   (`mruby-gpu-narray`, `mruby-gpu-kernel`, `mruby-gpu-image`,
-   `mruby-gpu-camera`) can switch from `github:` / `branch: 'main'` to
-   `spec.add_dependency 'mruby-gpu-runtime'` once their builds verify against
-   the registry entry.
+
+## The gems that build on it
+
+They are registered as well, and their `mrbgem.rake` names
+`mruby-gpu-runtime` without a repository:
+
+| Gem | Registered by |
+|---|---|
+| `mruby-gpu-narray` | [mruby/mgem-list#527](https://github.com/mruby/mgem-list/pull/527) |
+| `mruby-gpu-kernel` | [mruby/mgem-list#546](https://github.com/mruby/mgem-list/pull/546) |
+| `mruby-gpu-image` | [mruby/mgem-list#584](https://github.com/mruby/mgem-list/pull/584) |
+| `mruby-gpu-camera` | [mruby/mgem-list#585](https://github.com/mruby/mgem-list/pull/585) |

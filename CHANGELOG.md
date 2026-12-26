@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 While the version is `0.x`, the C API (`include/gpu_runtime.h` and
 `src/core/gpu_core.h`) may change between releases.
 
+## [Unreleased]
+
+### Added
+
+- mruby's own GC counts what the buffers hold, where mruby has
+  `mrb_gc_adjust_memory_usage()` (mruby/mruby#8132: mruby's `master`, after
+  4.0.0). `mrbgem.rake` finds it at build time, and it covers the buffers of
+  every gem on this one. `GPU.gc_threshold` and the retry after a failed
+  allocation stay as the backstop. With mruby 3.4.0 and 4.0.0 nothing changes,
+  and neither do `gpu_core.h`, the C API or the keys of `GPU.memory` (#57).
+- CI on mruby's `master`: `MRUBY_MASTER` and `MRUBY_MASTER_CHECK` in the CI
+  template (#57).
+- `test/core/memory_adjust_test.c`: what the core reports to a GC that counts
+  the buffers, tested without mruby (#57).
+
+### Changed
+
+- CI builds Spinel at `77102de8`, which has matz/spinel#18888, #18889 and
+  #18890: a package's C finds the headers of its dependencies (#57).
+- The documentation says that this gem is on mgem-list
+  (mruby/mgem-list#583), so that its name is enough to depend on it (#57).
+
+### Fixed
+
+- `test/spinel/test/errors_test.rb` accepts the message "Out of memory", which
+  mruby after 4.0 keeps for its own `NoMemoryError` (mruby/mruby#8121) (#57).
+
 ## [0.2.0] - 2026-12-24
 
 Release of the Ruby Association Grant 2026 runtime architecture: plain-C core,
@@ -123,5 +150,6 @@ CI.
 - Removed `gpu_runtime_legacy.h`, moving internal declarations into
   `src/gpu_internal.h` (#17).
 
+[Unreleased]: https://github.com/yujiteshima/mruby-gpu-runtime/compare/v0.2.0...main
 [0.2.0]: https://github.com/yujiteshima/mruby-gpu-runtime/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yujiteshima/mruby-gpu-runtime/releases/tag/v0.1.0

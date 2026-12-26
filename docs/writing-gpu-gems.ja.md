@@ -74,14 +74,13 @@ MRuby::Gem::Specification.new('mruby-gpu-scale') do |spec|
   spec.version = '0.1.0'
   spec.summary = 'Minimal sample GPU gem: scales a float32 buffer on Vulkan via mruby-gpu-runtime'
 
-  # mruby-gpu-runtime はまだ mgem-list にないため、リポジトリとブランチを明示する。
-  # `branch: 'main'` がないと存在しない `master` を clone して失敗する。
+  # mruby-gpu-runtime は mgem-list にあるため、名前だけでよい。
   # include パス（gpu_runtime.h）と Vulkan ローダーは依存側から引き継がれる。
-  spec.add_dependency 'mruby-gpu-runtime', github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'
+  spec.add_dependency 'mruby-gpu-runtime'
 
   # 任意: GPU::SFloat / GPU::UInt8 / GPU::UInt16 / GPU::Int32 / GPU::SComplex を
   # 入出力にするなら mruby-gpu-narray にも依存する。
-  # spec.add_dependency 'mruby-gpu-narray', github: 'yujiteshima/mruby-gpu-narray', branch: 'main'
+  # spec.add_dependency 'mruby-gpu-narray'
 end
 ```
 
@@ -92,10 +91,11 @@ end
   依存先から `<gpu_runtime.h>` が見えます。
 - **シェーダー用のビルド手順は不要です。** mruby は `src/*.c` を自動でコンパイルし、
   `#include "shader/scale_spv.h"` は `src/gpu_scale.c` からの相対パスで解決されます。
-- **`master` ブランチを持たない GitHub 依存には必ず `branch: 'main'` を書きます。**
+- **`master` ブランチを持たない GitHub リポジトリを指定するときは、必ず `branch: 'main'` を書きます。**
+  たとえば fork を使う場合です（`github: 'you/mruby-gpu-runtime', branch: 'main'`）。
 - **依存行を一度単体で確認してください。** `build_config.rb` にローカルパスで
   `mruby-gpu-runtime` を書くと、`add_dependency` の取得元設定は読まれません。自分の gem
-  だけを書いた `build_config.rb` で一度ビルドし、GitHub から正しく取得できることを確認します。
+  だけを書いた `build_config.rb` で一度ビルドし、mgem-list 経由で正しく取得できることを確認します。
 - **Vulkan を直接呼ばないでください。** `libvulkan` 呼び出しを `mruby-gpu-runtime` に
   集約することで、全 GPU gem が同じデバイス・キュー・バッファプール・遅延バッチを共有できます。
 
@@ -762,9 +762,9 @@ license: MIT
 ```
 
 `mgem-list` の既定ブランチは `master` なので `branch: main` を必ず書きます。
-`dependencies:` にはすでに `mruby/mgem-list` に登録済みの gem だけを書きます
-（`mruby-gpu-runtime` は未登録のため、登録されるまでは `mrbgem.rake` 側の
-`github: 'yujiteshima/mruby-gpu-runtime', branch: 'main'` を残してください）。
+`dependencies:` にはすでに `mruby/mgem-list` に登録済みの gem だけを書きます。
+`mruby-gpu-runtime` は 2026-12-25 に登録済みです
+（[mruby/mgem-list#583](https://github.com/mruby/mgem-list/pull/583)）。
 
 ---
 
