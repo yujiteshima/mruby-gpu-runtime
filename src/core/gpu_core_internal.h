@@ -322,7 +322,7 @@ long gpu_sync_buffer(GpuBuffer *buf);
 
 /* The memory-adjust hook: it tells the collector of the binding how many
  * bytes of buffers its objects own, for a collector that schedules itself by
- * memory outside its heap too (mruby after 4.0.0, with
+ * memory outside its heap too (mruby master, after 4.1.1, with
  * mrb_gc_adjust_memory_usage). See "Memory and the GC" in gpu_buffer.c.
  *
  * `delta` is +n before the core asks for the memory of a buffer of n bytes,

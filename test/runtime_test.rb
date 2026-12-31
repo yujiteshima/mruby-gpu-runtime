@@ -2483,7 +2483,7 @@ if Object.const_defined?(:GPURuntimeTest)
 
   # -- mruby's own GC and the buffers --
   #
-  # mruby after 4.0.0 counts memory outside its heap that its objects own
+  # mruby master (after 4.1.1) counts memory outside its heap that its objects own
   # (mrb_gc_adjust_memory_usage), and starts its GC by that count. The runtime
   # reports every buffer to it: the bytes that were asked for, before it gets
   # the memory for them, and the same taken back when the buffer is released

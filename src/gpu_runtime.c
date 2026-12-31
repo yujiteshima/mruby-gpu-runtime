@@ -37,7 +37,7 @@ static int gpu_mrb_collect(void) {
 
 /* ---- The memory-adjust hook (gpu_core_set_memory_adjust) ----
  *
- * mruby after 4.0.0 counts memory outside its heap that its objects own, and
+ * mruby master (after 4.1.1) counts memory outside its heap that its objects own, and
  * starts its GC by it: a minor GC for each GC.malloc_threshold bytes that
  * are added, and a full one when what is alive has doubled. The core reports
  * each buffer: when it is created, which may run the GC, and when it is

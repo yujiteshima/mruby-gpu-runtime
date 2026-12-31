@@ -92,7 +92,7 @@ MRUBY_MASTER: 'true'
 MRUBY_MASTER_CHECK: GPURuntimeTest.gc_adjust_memory_usage?
 ```
 
-Its `mrbgem.rake` looks for `mrb_gc_adjust_memory_usage()` in mruby's headers ([README.md](../README.md#mruby-after-40-its-own-gc-counts-the-buffers)), and `GPURuntimeTest`, which `test/capi` defines, says whether the runtime was built to use it. `test/runtime_test.rb` checks the other side: that a runtime on 3.4.0 or 4.0.0 was not.
+Its `mrbgem.rake` looks for `mrb_gc_adjust_memory_usage()` in mruby's headers ([README.md](../README.md#mruby-master-after-411-its-own-gc-counts-the-buffers)), and `GPURuntimeTest`, which `test/capi` defines, says whether the runtime was built to use it. `test/runtime_test.rb` checks the other side: that a runtime on 3.4.0 or 4.0.0 was not.
 
 A gem that has nothing to check sets `MRUBY_MASTER_CHECK: ''`. A gem that tests on the releases only sets `MRUBY_MASTER: 'false'`. When mruby has made its next release, add it to the matrix of the `test` job.
 
