@@ -16,7 +16,7 @@ MRuby::Gem::Specification.new('mruby-gpu-runtime') do |spec|
   }
   spec.export_include_paths << File.join(dir, 'src/core')
 
-  # mruby after 4.0.0 can be told of memory outside its heap, and then starts
+  # mruby master (after 4.1.1) can be told of memory outside its heap, and then starts
   # its GC by it (mrb_gc_adjust_memory_usage, mruby/mruby#8132). Where mruby
   # has the function, src/gpu_runtime.c reports the buffers with it.
   gc_h = File.join(MRUBY_ROOT, 'include/mruby/gc.h')

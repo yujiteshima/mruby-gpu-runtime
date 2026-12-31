@@ -65,7 +65,7 @@
  *     covers what the early GC does not see: memory that other programs
  *     hold, and what a buffer costs the device beyond its size.
  *
- * mruby after 4.0.0 can also be told of memory outside its heap
+ * mruby master (after 4.1.1) can also be told of memory outside its heap
  * (mrb_gc_adjust_memory_usage), and then starts a GC of its own by it. The
  * memory-adjust hook (gpu_core_set_memory_adjust) tells it: +size before the
  * memory for a buffer is asked for, and -size when the buffer is released.

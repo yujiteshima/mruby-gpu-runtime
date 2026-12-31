@@ -12,10 +12,11 @@ While the version is `0.x`, the C API (`include/gpu_runtime.h` and
 
 - mruby's own GC counts what the buffers hold, where mruby has
   `mrb_gc_adjust_memory_usage()` (mruby/mruby#8132: mruby's `master`, after
-  4.0.0). `mrbgem.rake` finds it at build time, and it covers the buffers of
-  every gem on this one. `GPU.gc_threshold` and the retry after a failed
-  allocation stay as the backstop. With mruby 3.4.0 and 4.0.0 nothing changes,
-  and neither do `gpu_core.h`, the C API or the keys of `GPU.memory` (#57).
+  4.1.1; not in released 3.4.0, 4.0.0 or 4.1.x). `mrbgem.rake` finds it at
+  build time, and it covers the buffers of every gem on this one.
+  `GPU.gc_threshold` and the retry after a failed allocation stay as the
+  backstop. With mruby 3.4.0, 4.0.0 and 4.1.x nothing changes, and neither do
+  `gpu_core.h`, the C API or the keys of `GPU.memory` (#57).
 - CI on mruby's `master`: `MRUBY_MASTER` and `MRUBY_MASTER_CHECK` in the CI
   template (#57).
 - `test/core/memory_adjust_test.c`: what the core reports to a GC that counts
@@ -31,7 +32,8 @@ While the version is `0.x`, the C API (`include/gpu_runtime.h` and
 ### Fixed
 
 - `test/spinel/test/errors_test.rb` accepts the message "Out of memory", which
-  mruby after 4.0 keeps for its own `NoMemoryError` (mruby/mruby#8121) (#57).
+  mruby `master` (after 4.1.1) keeps for its own `NoMemoryError`
+  (mruby/mruby#8121) (#57).
 
 ## [0.2.0] - 2026-12-24
 

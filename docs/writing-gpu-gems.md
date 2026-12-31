@@ -354,7 +354,7 @@ Four rules keep buffer handling bug-free:
    pending batch). Every Ruby object whose `gpu_rt_buffer *` you still use must
    stay reachable (`self` and method arguments on the VM stack are safe; protect
    detached objects with `mrb_gc_protect` or avoid dropping them before the last
-   use of the buffer). On mruby after 4.0, mruby's own GC can run there as well,
+   use of the buffer). On mruby `master` (after 4.1.1), mruby's own GC can run there as well,
    because the runtime reports each buffer to it. Do not call
    `mrb_gc_adjust_memory_usage()` for your GPU buffers: they would count twice.
 3. **Never assume zeroed contents.** A new buffer may come from the buffer pool
